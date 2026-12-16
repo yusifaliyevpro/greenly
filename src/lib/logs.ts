@@ -1,5 +1,6 @@
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join, relative } from "node:path";
+import { withGuard, writeAtomic } from "./guard";
 import { checkSlug } from "./select";
 import type { GreenlyCheck } from "./types";
 
@@ -89,25 +90,17 @@ export function readManifest(dir: string): Manifest | null {
   }
 }
 
-/** Write via a temp file + rename, so a reader never sees a half-written file. */
-function writeAtomic(path: string, content: string): void {
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, content);
-  try {
-    renameSync(tmp, path);
-  } catch {
-    // Windows can refuse the rename while another process has the file open.
-    writeFileSync(path, content);
-    rmSync(tmp, { force: true });
-  }
-}
-
 /**
  * Saves each check's last output to `<dir>/logs/<slug>.log` plus a
- * `last-run.json` manifest. Write errors are swallowed so logging never breaks a run.
+ * `last-run.json` manifest. Named runs can share the folder, so a run changes only
+ * its own entries. Write errors are swallowed so logging never breaks a run.
  */
 export class LogStore {
-  private manifest: Manifest = { version: 1, updatedAt: "", checks: [] };
+  /** This run's entries, by slug. */
+  private readonly own = new Map<string, LogEntry>();
+  /** Every configured check, in manifest order. */
+  private order: string[] = [];
+  private updatedAt = "";
 
   /** `displayBase`: folder log paths are shown relative to (where greenly was started). */
   constructor(
@@ -116,16 +109,16 @@ export class LogStore {
   ) {}
 
   /**
-   * Start a run. A full run replaces every log; a partial run resets only the
-   * `selected` checks and keeps the others. Entries follow `all` (config order).
+   * Start a run. A full run replaces every log; a partial run marks only the
+   * `selected` checks as not run yet. Entries follow `all` (config order).
    */
   begin(all: GreenlyCheck[], selected: GreenlyCheck[], full: boolean): void {
-    const previous = full ? [] : (readManifest(this.dir)?.checks ?? []);
-    const bySlug = new Map(previous.map((e) => [e.slug, e]));
-    const selectedSlugs = new Set(selected.map((c) => checkSlug(c.name)));
+    this.order = all.map((c) => checkSlug(c.name));
+    this.updatedAt = new Date().toISOString();
+    this.own.clear();
     for (const check of selected) {
       const slug = checkSlug(check.name);
-      bySlug.set(slug, {
+      this.own.set(slug, {
         name: check.name,
         slug,
         command: commandText(check.command),
@@ -135,14 +128,21 @@ export class LogStore {
         truncated: false,
       });
     }
-    const checks = all.map((c) => bySlug.get(checkSlug(c.name))).filter((e) => e !== undefined);
-    this.manifest = { version: 1, updatedAt: new Date().toISOString(), checks };
 
     this.safely(() => {
       if (full) rmSync(join(this.dir, "logs"), { recursive: true, force: true });
       mkdirSync(join(this.dir, "logs"), { recursive: true });
-      for (const slug of selectedSlugs) rmSync(this.pathFor(slug), { force: true });
-      this.writeManifest();
+      this.save([...this.own.values()], full);
+    });
+  }
+
+  /** A check is about to run: drop its old log, which until now may belong to another run. */
+  start(check: GreenlyCheck): void {
+    const entry = this.own.get(checkSlug(check.name));
+    if (!entry) return;
+    this.safely(() => {
+      rmSync(this.pathFor(entry.slug), { force: true });
+      this.save([entry]);
     });
   }
 
@@ -159,7 +159,7 @@ export class LogStore {
   /** Save a finished check's output and update the manifest. */
   record(check: GreenlyCheck, input: RecordInput): void {
     const slug = checkSlug(check.name);
-    const entry = this.manifest.checks.find((e) => e.slug === slug);
+    const entry = this.own.get(slug);
     if (!entry) return;
     Object.assign(entry, {
       status: input.status,
@@ -176,12 +176,22 @@ export class LogStore {
       "\n";
     this.safely(() => {
       writeAtomic(this.pathFor(slug), header + input.output);
-      this.writeManifest();
+      this.save([entry]);
     });
   }
 
-  private writeManifest(): void {
-    writeAtomic(join(this.dir, "last-run.json"), JSON.stringify(this.manifest, null, 2) + "\n");
+  /** Put `entries` in the saved manifest, keeping what other runs saved there unless `replace`. */
+  private save(entries: LogEntry[], replace = false): void {
+    withGuard(this.dir, () => {
+      const saved = replace ? null : readManifest(this.dir);
+      const bySlug = new Map((saved?.checks ?? []).map((e) => [e.slug, e]));
+      for (const entry of entries) bySlug.set(entry.slug, entry);
+      const checks = this.order.map((slug) => bySlug.get(slug)).filter((e) => e !== undefined);
+      // ISO timestamps sort as text: keep the start of the most recent run.
+      const updatedAt = saved && saved.updatedAt > this.updatedAt ? saved.updatedAt : this.updatedAt;
+      const manifest: Manifest = { version: 1, updatedAt, checks };
+      writeAtomic(join(this.dir, "last-run.json"), JSON.stringify(manifest, null, 2) + "\n");
+    });
   }
 
   private safely(fn: () => void): void {

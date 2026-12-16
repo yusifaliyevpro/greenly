@@ -36,11 +36,18 @@ Only `index.ts` and `cli.ts` live at the root of `src/`; everything else is in `
 - `src/lib/tail.ts` - `TailBuffer`: captured stdout/stderr keep only the last 1 MiB.
 - `src/lib/logs.ts` - `LogStore`: saves each check's last output to `node_modules/.cache/greenly/logs/<slug>.log`
   plus a `last-run.json` manifest (atomic writes, best-effort, never breaks a run). `begin(all, selected, full)`:
-  a full run replaces every log, a partial run only the selected ones. `needsRerun` feeds `--failed`.
+  a full run replaces every log, a partial run only the selected ones. Named runs can overlap, so each save
+  re-reads the manifest inside `withGuard` and changes only its own entries, and `start(check)` (not `begin`)
+  deletes a check's old log. `needsRerun` feeds `--failed`.
 - `src/lib/show-logs.ts` - `greenly logs` (summary, named logs, `--failed`, `--json`). No `--tail` on purpose:
   agents pipe through their own shell tools.
-- `src/lib/lock.ts` - `acquireLock`: `node_modules/.cache/greenly/lock` holds the pid of the run executing
-  checks; a second run waits, a dead pid's lock is taken over.
+- `src/lib/guard.ts` - `withGuard`: a `guard` file held for milliseconds around each read + rewrite of a shared
+  cache file (synchronous, not reentrant, stale ones are taken over). Also `writeAtomic` and `isAlive`.
+- `src/lib/lock.ts` - `RunLock`: `node_modules/.cache/greenly/runs.json` lists the live runs in arrival order with
+  the check (slug) each is running. A full run waits for every earlier run and makes later ones wait; named runs
+  (`--failed` too) go together and only take turns per check. `claim(slugs)` takes the first free check, so a busy
+  one moves behind the free ones. A run holds one check at a time, so runs can't deadlock. Entries of dead pids
+  are dropped; a run leaves the list at the end, on errors and on Ctrl+C.
 - `src/lib/colors.ts` - tiny zero-dep ANSI helper (respects `NO_COLOR` / TTY).
 - `src/lib/utils.ts` - package-manager helpers shared by `cli.ts` and `init.ts`: `PackageManager`,
   `detectPackageManager`, `detectLockfiles`, `installCommand` (the "install latest" / update command).
@@ -106,8 +113,8 @@ export default defineConfig({
 - `OutputMode`: `stream` (normal terminals, CI), `compact` (AI agent terminals unless `--verbose`: no live
   output, one line per passing check, the last `TAIL_LINES` of failing/warned output, log paths in the
   summary), `json` (only a JSON report on stdout; fixers' output is captured, never printed).
-- Every run saves output (stdout + stderr in arrival order, ANSI stripped) through `LogStore`, and only one
-  run per project executes checks at a time (`acquireLock`).
+- Every run saves output (stdout + stderr in arrival order, ANSI stripped) through `LogStore`, and `RunLock`
+  decides which runs may overlap.
 
 ## CLI
 

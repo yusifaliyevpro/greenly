@@ -6,7 +6,8 @@ import { parseArgs, parseLogsArgs, resolveMode } from "./lib/args";
 import { colors } from "./lib/colors";
 import { ConfigInvalidError, ConfigNotFoundError, loadGreenlyConfig } from "./lib/config";
 import { runInit } from "./lib/init";
-import { acquireLock } from "./lib/lock";
+import { RunLock } from "./lib/lock";
+import type { Holder } from "./lib/lock";
 import { CACHE_DIR, LogStore, needsRerun, readManifest } from "./lib/logs";
 import { runChecks } from "./lib/runner";
 import { RESERVED_NAMES, checkSlug, reservedChecks, selectChecks } from "./lib/select";
@@ -38,7 +39,8 @@ ${colors.bold("Options")}
   -h, --help         Show this help
 
   The last output of each check is saved in node_modules/.cache/greenly.
-  Only one greenly per project runs checks at a time, others wait for it.
+  Runs of named checks in one project wait for each other only on the checks
+  they share. A run of all checks never overlaps with another run.
 
 ${colors.bold("Config")}
   Add a greenly.config.{ts,js,mts,mjs,cts,cjs,json} file (found in the current
@@ -73,6 +75,14 @@ function printUpdateNotice(info: UpdateInfo): void {
   const pm = detectPackageManager(process.env.npm_config_user_agent, detectLockfiles(process.cwd()));
   console.log(colors.yellow(`Update available: greenly ${colors.dim(info.current)} -> ${colors.bold(info.latest)}`));
   console.log(colors.bold(installCommand(pm)) + "\n");
+}
+
+/** Say which run, and which of its checks, we are waiting for. stderr keeps `--json` output clean. */
+function reportWait({ pid, check }: Holder, waitingForCheck: boolean): void {
+  const text = waitingForCheck
+    ? `Check "${check}" is already running in another greenly run (pid ${pid}), waiting for it to finish...`
+    : `Another greenly run (pid ${pid}${check ? `, now on "${check}"` : ""}) is running checks here, waiting for it to finish...`;
+  console.error(colors.yellow(text));
 }
 
 /** Print unknown options and the help command. */
@@ -173,17 +183,17 @@ async function main(): Promise<void> {
       process.chdir(configDir);
     }
 
-    // Two runs at once (two agents, or a user and an agent) can exhaust RAM, so wait our turn.
-    const release = await acquireLock(cacheDir, (pid) => {
-      console.error(
-        colors.yellow(`Another greenly run (pid ${pid}) is running checks here, waiting for it to finish...`),
-      );
-    });
+    // Two full runs at once (two agents, or a user and an agent) can exhaust RAM, so those take turns.
+    const full = names.length === 0;
+    const lock = await RunLock.join(cacheDir, { full, onWait: reportWait });
     const logs = new LogStore(cacheDir, startCwd);
-    logs.begin(config.checks, selected, names.length === 0);
-
-    const { exitCode } = await runChecks({ ...config, checks: selected }, { ...mode, logs });
-    release();
+    let exitCode: number;
+    try {
+      logs.begin(config.checks, selected, full);
+      ({ exitCode } = await runChecks({ ...config, checks: selected }, { ...mode, logs, lock }));
+    } finally {
+      lock.release();
+    }
     // Set exitCode instead of process.exit() so pending async handles (e.g. an
     // undici socket left open by a fetch in a function check) close cleanly.
     process.exitCode = exitCode;

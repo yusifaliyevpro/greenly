@@ -1,45 +1,215 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { acquireLock, isAlive } from "../src/lib/lock";
+import { GUARD_FILE, isAlive, withGuard } from "../src/lib/guard";
+import { RUNS_FILE, RunLock } from "../src/lib/lock";
+import type { Holder, JoinOptions } from "../src/lib/lock";
 
 let dir: string;
+let open: RunLock[];
+
+const noWait = () => {};
+const pause = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+const onWaitMock = () => vi.fn<(holder: Holder, waitingForCheck: boolean) => void>();
+
+async function joinRun(full: boolean, onWait: JoinOptions["onWait"] = noWait): Promise<RunLock> {
+  const lock = await RunLock.join(dir, { full, onWait, pollMs: 10 });
+  open.push(lock);
+  return lock;
+}
+
+/** Whether `promise` has settled after a few polls. */
+async function settled(promise: Promise<unknown>): Promise<boolean> {
+  return Promise.race([promise.then(() => true), pause().then(() => false)]);
+}
+
+/** Run `slugs` like the runner does. Returns the order they ran in. */
+async function runAll(slugs: string[]): Promise<string[]> {
+  const lock = await joinRun(false);
+  const pending = [...slugs];
+  const order: string[] = [];
+  while (pending.length > 0) {
+    const slug = await lock.claim(pending);
+    pending.splice(pending.indexOf(slug), 1);
+    order.push(slug);
+    await pause(5);
+    lock.done();
+  }
+  lock.release();
+  return order;
+}
+
+function writeRuns(runs: object[]): void {
+  writeFileSync(join(dir, RUNS_FILE), JSON.stringify(runs));
+}
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "greenly-lock-"));
+  open = [];
 });
-afterEach(() => rmSync(dir, { recursive: true, force: true }));
+afterEach(() => {
+  for (const lock of open) lock.release();
+  rmSync(dir, { recursive: true, force: true });
+});
 
-describe("acquireLock", () => {
-  it("writes our pid and removes the lock on release", async () => {
-    const release = await acquireLock(dir, () => {});
-    expect(readFileSync(join(dir, "lock"), "utf8")).toBe(String(process.pid));
-    release();
-    expect(existsSync(join(dir, "lock"))).toBe(false);
-  });
-
-  it("takes over a lock left by a dead process", async () => {
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "lock"), "999999999");
-    const onWait = vi.fn<(pid: number) => void>();
-    const release = await acquireLock(dir, onWait);
+describe("named runs", () => {
+  it("don't wait for each other when they share no check", async () => {
+    const onWait = onWaitMock();
+    const js = await joinRun(false, onWait);
+    const rust = await joinRun(false, onWait);
+    expect(await js.claim(["typescript", "oxlint"])).toBe("typescript");
+    expect(await rust.claim(["rustfmt", "clippy"])).toBe("rustfmt");
     expect(onWait).not.toHaveBeenCalled();
-    expect(readFileSync(join(dir, "lock"), "utf8")).toBe(String(process.pid));
-    release();
   });
 
-  it("waits while a live process holds the lock", async () => {
-    // The parent process (vitest's runner) is alive and isn't us.
-    writeFileSync(join(dir, "lock"), String(process.ppid));
-    const onWait = vi.fn<(pid: number) => void>();
-    const pending = acquireLock(dir, onWait, 10);
-    await new Promise((r) => setTimeout(r, 50));
-    expect(onWait).toHaveBeenCalledWith(process.ppid);
-    rmSync(join(dir, "lock"));
-    const release = await pending;
-    expect(readFileSync(join(dir, "lock"), "utf8")).toBe(String(process.pid));
-    release();
+  it("run their free checks first, then wait only for the shared one", async () => {
+    const onWait = onWaitMock();
+    const first = await joinRun(false);
+    const second = await joinRun(false, onWait);
+    await first.claim(["typescript"]);
+
+    expect(await second.claim(["typescript", "oxlint"])).toBe("oxlint");
+    second.done();
+    expect(onWait).not.toHaveBeenCalled();
+
+    const shared = second.claim(["typescript"]);
+    expect(await settled(shared)).toBe(false);
+    expect(onWait).toHaveBeenCalledExactlyOnceWith({ pid: process.pid, check: "typescript" }, true);
+
+    // Released by the other run's check ending, not by that run ending.
+    first.done();
+    expect(await shared).toBe("typescript");
+    expect(await first.claim(["tests"])).toBe("tests");
+  });
+
+  it("never deadlock when they take shared checks in opposite order", async () => {
+    const orders = await Promise.all([runAll(["a", "b"]), runAll(["b", "a"]), runAll(["a", "b"])]);
+    for (const order of orders) expect(order.toSorted()).toEqual(["a", "b"]);
+  });
+});
+
+describe("full runs", () => {
+  it.each([
+    ["full", "full", true, true],
+    ["full", "named", true, false],
+    ["named", "full", false, true],
+  ])("a %s run makes a %s run wait for all of it", async (_a, _b, firstFull, secondFull) => {
+    const onWait = onWaitMock();
+    const first = await joinRun(firstFull);
+    await first.claim(["typescript"]);
+    const second = joinRun(secondFull, onWait);
+    expect(await settled(second)).toBe(false);
+    expect(onWait).toHaveBeenCalledExactlyOnceWith({ pid: process.pid, check: "typescript" }, false);
+
+    first.done();
+    expect(await settled(second)).toBe(false);
+    first.release();
+    await second;
+  });
+
+  it("isn't overtaken by named runs that arrive while it waits", async () => {
+    const first = await joinRun(false);
+    const full = joinRun(true);
+    await pause(20);
+    const late = joinRun(false);
+    expect(await settled(late)).toBe(false);
+    first.release();
+    const fullLock = await full;
+    expect(await settled(late)).toBe(false);
+    fullLock.release();
+    await late;
+  });
+});
+
+describe("stale locks and release", () => {
+  it("ignores and drops runs left by dead processes", async () => {
+    writeRuns([
+      { id: "dead-full", pid: 999999999, full: true, check: "typescript" },
+      { id: "dead-named", pid: 999999998, full: false, check: "typescript" },
+      // Our own pid, but from an earlier process that had the same one.
+      { id: "reused", pid: process.pid, full: true, check: "typescript" },
+    ]);
+    const onWait = onWaitMock();
+    const lock = await joinRun(false, onWait);
+    expect(await lock.claim(["typescript"])).toBe("typescript");
+    expect(onWait).not.toHaveBeenCalled();
+    expect(readFileSync(join(dir, RUNS_FILE), "utf8")).not.toContain("dead");
+  });
+
+  it("waits for a live process", async () => {
+    writeRuns([{ id: "other", pid: process.ppid, full: false, check: "typescript" }]);
+    const onWait = onWaitMock();
+    const lock = await joinRun(false, onWait);
+    const claim = lock.claim(["typescript"]);
+    expect(await settled(claim)).toBe(false);
+    expect(onWait).toHaveBeenCalledWith({ pid: process.ppid, check: "typescript" }, true);
+    writeRuns([]);
+    await claim;
+  });
+
+  it("survives a broken runs file", async () => {
+    writeFileSync(join(dir, RUNS_FILE), "{not json");
+    const lock = await joinRun(true);
+    expect(await lock.claim(["a"])).toBe("a");
+  });
+
+  it("registers again when the runs file was deleted during the run", async () => {
+    const lock = await joinRun(true);
+    rmSync(join(dir, RUNS_FILE));
+    await lock.claim(["a"]);
+    const second = joinRun(true);
+    expect(await settled(second)).toBe(false);
+    lock.release();
+    await second;
+  });
+
+  it("release frees the run and its check, and stops listening", async () => {
+    const before = process.listenerCount("SIGINT");
+    const lock = await joinRun(true);
+    await lock.claim(["a"]);
+    expect(process.listenerCount("SIGINT")).toBe(before + 1);
+    lock.release();
+    lock.release();
+    expect(process.listenerCount("SIGINT")).toBe(before);
+    expect(JSON.parse(readFileSync(join(dir, RUNS_FILE), "utf8"))).toEqual([]);
+  });
+
+  it("releases on Ctrl+C, then lets the signal end the process", async () => {
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => true);
+    const lock = await joinRun(true);
+    await lock.claim(["a"]);
+    process.emit("SIGINT", "SIGINT");
+    const calls = [...kill.mock.calls];
+    kill.mockRestore();
+    expect(calls).toEqual([[process.pid, "SIGINT"]]);
+    expect(JSON.parse(readFileSync(join(dir, RUNS_FILE), "utf8"))).toEqual([]);
+  });
+});
+
+describe("withGuard", () => {
+  it("runs the function and removes the guard, also when it throws", () => {
+    expect(withGuard(dir, () => existsSync(join(dir, GUARD_FILE)))).toBe(true);
+    expect(() =>
+      withGuard(dir, () => {
+        throw new Error("boom");
+      }),
+    ).toThrow("boom");
+    expect(existsSync(join(dir, GUARD_FILE))).toBe(false);
+  });
+
+  it("takes over a guard left by a dead process", () => {
+    writeFileSync(join(dir, GUARD_FILE), "999999999");
+    expect(withGuard(dir, () => 1)).toBe(1);
+    expect(existsSync(join(dir, GUARD_FILE))).toBe(false);
+  });
+
+  it("takes over an old guard without a pid", () => {
+    const path = join(dir, GUARD_FILE);
+    writeFileSync(path, "");
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(path, old, old);
+    expect(withGuard(dir, () => 1)).toBe(1);
   });
 });
 

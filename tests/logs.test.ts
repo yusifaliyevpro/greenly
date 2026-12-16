@@ -97,6 +97,39 @@ describe("LogStore", () => {
     expect(readManifest(dir)?.checks.map((c) => c.slug)).toEqual(["typescript", "oxlint"]);
   });
 
+  it("keeps both runs' results when two partial runs overlap", () => {
+    const js = new LogStore(dir, root);
+    const rust = new LogStore(dir, root);
+    js.begin(checks, [checks[0], checks[1]], false);
+    js.record(checks[0], { ...done, status: "failed", output: "ts error" });
+    rust.begin(checks, [checks[2]], false);
+    rust.record(checks[2], { ...done, status: "failed", output: "test error" });
+    js.record(checks[1], { ...done, status: "passed", output: "" });
+
+    const manifest = readManifest(dir);
+    expect(manifest?.checks.map((c) => [c.slug, c.status])).toEqual([
+      ["typescript", "failed"],
+      ["oxlint", "passed"],
+      ["tests", "failed"],
+    ]);
+    expect(needsRerun(manifest!)).toEqual(["typescript", "tests"]);
+    expect(logBody(readFileSync(js.pathFor("typescript"), "utf8"))).toBe("ts error");
+  });
+
+  it("keeps another run's log of a shared check until that check starts again", () => {
+    const first = new LogStore(dir, root);
+    const second = new LogStore(dir, root);
+    first.begin(checks, [checks[0]], false);
+    first.record(checks[0], { ...done, status: "failed", output: "ts error" });
+    second.begin(checks, [checks[0], checks[1]], false);
+    expect(logBody(readFileSync(first.pathFor("typescript"), "utf8"))).toBe("ts error");
+    // Finished after the second run began: its result must not outlive the rerun's start.
+    first.record(checks[0], { ...done, status: "passed", output: "" });
+    second.start(checks[0]);
+    expect(readManifest(dir)?.checks[0].status).toBe("not-run");
+    expect(existsSync(first.pathFor("typescript"))).toBe(false);
+  });
+
   it("picks failed, warned and not-run checks for --failed", () => {
     const store = new LogStore(dir, root);
     store.begin(checks, checks, true);

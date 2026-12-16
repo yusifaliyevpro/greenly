@@ -84,7 +84,10 @@ Or wire it into your scripts so `pnpm check` works too:
 - greenly exits with code `1` if any non-optional check is still failing (with `--strict`, also if any check warned), otherwise `0`.
 - In a monorepo, greenly uses the nearest `greenly.config.*` in the current folder or a parent (up to the repository root) and runs the commands from that config's folder.
 - Every run saves each check's output (pass or fail) to `node_modules/.cache/greenly/logs/<check>.log`, plus a `last-run.json` summary. A full run replaces all logs; `greenly oxlint oxfmt` replaces only those two. Read them later with `greenly logs`, without running the checks again.
-- Only one greenly per project runs checks at a time. A second run (another agent, or you) waits for the first one to finish, so two slow test suites never fight over RAM.
+- Two runs in the same project (another agent, you, or parallel CI steps) wait for each other only when they need to:
+  - Runs of named checks that share no check (`greenly typescript oxlint` and `greenly clippy`) run at the same time.
+  - If they share a check, only that check waits, until the other run has finished it. The run does its other checks first, so their order can change.
+  - A full run (`greenly` with no names) never overlaps with any other run, so two slow test suites never fight over RAM. `greenly --failed` counts as a run of named checks.
 
 ### In AI agent terminals
 
