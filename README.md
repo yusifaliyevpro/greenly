@@ -96,7 +96,7 @@ Or wire it into your scripts so `pnpm check` works too:
 
 `greenly --parallel` (or `parallel: true` in the config) runs up to 4 checks at the same time; `--parallel=8` or `parallel: 8` sets the number.
 
-- Each check's output is printed in one piece when it finishes.
+- In your terminal the running checks are listed at the bottom (`▶ Tests...`). Each check's output is printed in one piece above them when it finishes.
 - Fixers edit files, so they run after the checks running at the same time have finished.
 - `parallel: false` on a check makes it run alone: after the checks before it, and before the ones after it. Use it for checks that write files others read, like a build or code generation.
 
@@ -120,7 +120,7 @@ checks: [
 
 In AI agent terminals (Claude Code, Cursor, Codex, Gemini CLI, Copilot CLI, ...), greenly keeps the output small so agents don't need to `tail` it and run the checks again:
 
-- Output is **compact**: a line when a check starts and one when it passes (plus one every 30 seconds while it runs), and the last 40 lines of each failing or warned check. The summary points each problem check at its saved log file (`→ node_modules/.cache/greenly/logs/tests.log (412 lines)`). Use `--verbose` for the full live output.
+- Output is **compact**: one line per passing check, and the last 40 lines of each failing or warned check. The summary points each problem check at its saved log file (`→ node_modules/.cache/greenly/logs/tests.log (412 lines)`). Use `--verbose` for the full live output.
 - After fixing, `greenly --failed` runs only the checks that failed, warned or did not run last time, and checks added since.
 - The summary compares with the last run: `Since the last run: 2 now passing (oxlint, tests), 1 still failing (build)`.
 - In git projects, `greenly logs` tells whether any file changed since each check ran. If none did, the results still hold and there is no need to run the checks again.

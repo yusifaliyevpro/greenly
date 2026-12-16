@@ -3,6 +3,7 @@ import { checkVersion } from "./scripts/version";
 
 export default defineConfig({
   name: "greenly",
+  parallel: true,
   checks: [
     { name: "TypeScript", command: "pnpm tsc --noEmit" },
     { name: "Oxfmt", command: "pnpm fmt:check", onFail: "pnpm fmt" },

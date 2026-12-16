@@ -6,6 +6,7 @@ import { formatThrown, runCaptured, runFunction, runShell } from "./exec";
 import type { CommandResult } from "./exec";
 import { changedFiles, fingerprint, takeSnapshot } from "./git";
 import { GROUP_END, failureAnnotation, groupStart } from "./github";
+import { canRedraw, setLiveLines } from "./live";
 import type { RunLock } from "./lock";
 import { commandText, countLines, lineCount } from "./logs";
 import type { LogStore, RunDiff } from "./logs";
@@ -110,8 +111,6 @@ const SIDE_PADDING = 3;
 export const TAIL_LINES = 40;
 /** Checks run at once with `parallel: true`, so a small machine isn't overloaded. */
 const DEFAULT_PARALLEL = 4;
-/** How often compact mode says that a check is still running. */
-const HEARTBEAT_MS = 30_000;
 /** Files changed by a fixer that are listed in the terminal. The JSON report has all of them. */
 const MAX_LISTED_FILES = 20;
 
@@ -312,11 +311,6 @@ export async function runChecks(config: GreenlyConfig, options: RunOptions = {})
     const slug = checkSlug(check.name);
     const env = options.project ? nestedEnv(process.env, options.project, slug) : undefined;
     const started = performance.now();
-    const heartbeat = compact
-      ? setInterval(() => {
-          console.log(colors.dim(`… ${check.name} is still running (${formatDuration(performance.now() - started)})`));
-        }, HEARTBEAT_MS)
-      : undefined;
     const common = { live, timeout: check.timeout, signal };
     let run: CommandResult;
     if (typeof check.command === "function") {
@@ -336,11 +330,16 @@ export async function runChecks(config: GreenlyConfig, options: RunOptions = {})
         onSpawn: (pid) => lock?.started(slug, pid),
       });
     }
-    clearInterval(heartbeat);
     return { run, durationMs: performance.now() - started };
   };
 
   const grouped = github && stream;
+  /** In a parallel run in your own terminal, the running checks are listed below the finished ones. */
+  const live = stream && parallel && !github && canRedraw(process.env, process.stdout.isTTY ?? false);
+  const listed = new Set<string>();
+  const showRunning = () => {
+    if (live) setLiveLines([...listed].map((running) => `▶ ${running}...`));
+  };
   /** Name and command of a check, above its output. On GitHub this opens a collapsed group. */
   const printHeader = (check: GreenlyCheck) => {
     console.log(grouped ? groupStart(`▶ ${check.name}`) : colors.bold(colors.yellow(`▶ ${check.name}`)));
@@ -499,19 +498,19 @@ export async function runChecks(config: GreenlyConfig, options: RunOptions = {})
       const slug = checkSlug(check.name);
       try {
         const ranOn = files;
-        if (stream && !parallel) {
-          printHeader(check);
-        } else if (visible) console.log(colors.dim(`▶ ${check.name}...`));
+        if (stream && !parallel) printHeader(check);
+        listed.add(check.name);
+        showRunning();
 
         const attempt = await execute(check, stream && !parallel);
         if (attempt.run.aborted) {
           if (!parallel) endGroup(attempt.run.stdout);
           return;
         }
-        if (stream && parallel) {
-          console.log();
-          printHeader(check);
-        }
+        listed.delete(check.name);
+        // Cleared while this check's block is printed, and back below it in the end.
+        if (live) setLiveLines([]);
+        if (stream && parallel) printHeader(check);
         report(check, attempt, !parallel);
 
         if (attempt.run.ok) {
@@ -531,6 +530,8 @@ export async function runChecks(config: GreenlyConfig, options: RunOptions = {})
         separator();
         bailOn(check);
       } finally {
+        listed.delete(check.name);
+        showRunning();
         lock?.done(slug);
       }
     };

@@ -18,6 +18,7 @@ import { ConfigInvalidError, ConfigLoadError, ConfigNotFoundError, loadGreenlyCo
 import { writeJobSummary } from "./lib/github";
 import { runInit } from "./lib/init";
 import { listChecks } from "./lib/list";
+import { printAbove } from "./lib/live";
 import type { Holder } from "./lib/lock";
 import { CACHE_DIR, needsRerun, readManifest } from "./lib/logs";
 import { isNested } from "./lib/nested";
@@ -122,7 +123,7 @@ function reportWait({ pid, check }: Holder, waitingForCheck: boolean): void {
   const text = waitingForCheck
     ? `Check "${check}" is already running in another greenly run (pid ${pid}), waiting for it to finish...`
     : `Another greenly run (pid ${pid}${check ? `, now on "${check}"` : ""}) is running checks here, waiting for it to finish...`;
-  console.error(colors.yellow(text));
+  printAbove(() => console.error(colors.yellow(text)));
 }
 
 /** Report an error that stops greenly before any check runs. With `--json`, also as JSON on stdout. */

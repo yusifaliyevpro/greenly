@@ -1,5 +1,4 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -7,11 +6,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { withAgentsSection, withStopHook } from "../src/lib/agent-setup";
 import { loadConfig, runChecks } from "../src/lib/api";
 import { captureOutput } from "../src/lib/capture";
-import { changedFiles, fingerprint, takeSnapshot } from "../src/lib/git";
+import { isAlive } from "../src/lib/guard";
+import { canRedraw, printAbove, setLiveLines } from "../src/lib/live";
 import { nestedEnv, parentChecks } from "../src/lib/nested";
 import { descendants } from "../src/lib/process-tree";
 import { parallelGroups, resolveParallel } from "../src/lib/runner";
-import { stopHook } from "../src/lib/stop-hook";
 import { suggest } from "../src/lib/suggest";
 import type { GreenlyCheck } from "../src/lib/types";
 import { detectEnvironment, splitByWhen } from "../src/lib/when";
@@ -21,18 +20,7 @@ let root: string;
 const startCwd = process.cwd();
 
 const file = (name: string, text: string) => writeFileSync(join(root, name), text);
-const git = (...args: string[]) =>
-  execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: root, stdio: "pipe" });
-/** A check that passes when a.txt says "good". */
-const checkA = `node -e "process.exit(require('fs').readFileSync('a.txt','utf8')==='good'?0:1)"`;
-const writeA = (text: string) => `node -e "require('fs').writeFileSync('a.txt','${text}')"`;
-
-const runFix = (onFail: GreenlyCheck["onFail"]) =>
-  runChecks({ checks: [{ name: "A", command: checkA, onFail }] }, { autoFix: true, cwd: root });
-
 const only = (when?: GreenlyCheck["when"]): GreenlyCheck => ({ name: String(when), command: "x", when });
-
-const manifest = () => readFileSync(join(root, "node_modules/.cache/greenly/last-run.json"), "utf8");
 
 const chatty = (name: string) => ({
   name,
@@ -49,11 +37,6 @@ const grouped = (name: string, parallel?: boolean) => ({ name, command: "x", par
 beforeEach(() => {
   root = realpathSync.native(mkdtempSync(join(tmpdir(), "greenly-features-")));
   file("a.txt", "bad");
-  file("b.txt", "same");
-  file(".gitignore", "node_modules\n");
-  git("init", "-q");
-  git("add", ".");
-  git("commit", "-qm", "init");
 });
 afterEach(() => {
   process.chdir(startCwd);
@@ -61,48 +44,12 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 });
 
-describe("fixers", { timeout: 20_000 }, () => {
-  it("reports a fix only when the check passes again, and the files it changed", async () => {
-    const { results, exitCode } = await runFix(writeA("good"));
-    expect(results[0]).toMatchObject({ status: "fixed", changedFiles: ["a.txt"] });
-    expect(exitCode).toBe(0);
-  });
-
-  it("fails when the fixer succeeds without fixing anything", async () => {
-    const { results, exitCode } = await runFix(`node -e "process.exit(0)"`);
-    expect(results[0]).toMatchObject({ status: "failed", changedFiles: [] });
-    expect(exitCode).toBe(1);
-  });
-
-  it("survives a fixer that prints more than 1 MiB, and keeps its stderr", async () => {
-    const { results } = await runFix(() => {
-      process.stderr.write("from the fixer\n");
-      writeFileSync(join(root, "a.txt"), "good");
-      // Not console.log: Vitest replaces it and would print every line.
-      for (let i = 0; i < 30_000; i++) process.stdout.write("reformatted some file with a long enough name\n");
-    });
-    expect(results[0].status).toBe("fixed");
-    const shell = await runFix(
-      `node -e "for(let i=0;i<40000;i++)console.log('reformatted some file with a long name')" && ${writeA("good")}`,
-    );
-    expect(shell.results[0].status).toBe("passed"); // a.txt was already fixed above
-    file("a.txt", "bad");
-    const again = await runFix(
-      `node -e "for(let i=0;i<40000;i++)console.log('reformatted some file with a long name')" && ${writeA("good")}`,
-    );
-    expect(again.results[0].status).toBe("fixed");
-  });
-});
-
-describe("timeout", { timeout: 20_000 }, () => {
-  it("ends a command and everything it started", async () => {
-    const started = Date.now();
-    const command = `node -e "setTimeout(()=>require('fs').writeFileSync('late.txt',''),3000)"`;
-    const { results } = await runChecks({ checks: [{ name: "A", command, timeout: 500 }] }, { cwd: root });
+describe("timeout", () => {
+  it("fails the check and says so", async () => {
+    const command = `node -e "setTimeout(()=>{},60000)"`;
+    const { results } = await runChecks({ checks: [{ name: "A", command, timeout: 200 }] }, { cwd: root });
     expect(results[0]).toMatchObject({ status: "failed", timedOut: true });
-    expect(results[0].output).toContain("Timed out after 0.5s.");
-    await sleep(Math.max(0, 4000 - (Date.now() - started)));
-    expect(existsSync(join(root, "late.txt"))).toBe(false);
+    expect(results[0].output).toContain("Timed out after 0.2s.");
   });
 
   it("aborts a function's signal", async () => {
@@ -115,7 +62,7 @@ describe("timeout", { timeout: 20_000 }, () => {
   });
 });
 
-describe("parallel", { timeout: 20_000 }, () => {
+describe("parallel", () => {
   it("runs at most the given number of checks at once and reports in config order", async () => {
     let now = 0;
     let most = 0;
@@ -233,26 +180,6 @@ describe("when", () => {
   });
 });
 
-describe("snapshots", () => {
-  it("depend on content only", async () => {
-    const first = await takeSnapshot(root);
-    file("c.txt", "new");
-    const second = await takeSnapshot(root);
-    expect(changedFiles(first!, second!, root)).toEqual(["c.txt"]);
-    git("add", ".");
-    git("commit", "-qm", "c");
-    expect(fingerprint(await takeSnapshot(root))).toBe(fingerprint(second));
-    rmSync(join(root, "c.txt"));
-    expect(fingerprint(await takeSnapshot(root))).toBe(fingerprint(first));
-  });
-
-  it("are undefined outside git", async () => {
-    const outside = mkdtempSync(join(tmpdir(), "greenly-nogit-"));
-    expect(await takeSnapshot(outside)).toBeUndefined();
-    rmSync(outside, { recursive: true });
-  });
-});
-
 describe("JS API", () => {
   it("loads a config and runs chosen checks", async () => {
     const checks = [
@@ -266,6 +193,21 @@ describe("JS API", () => {
     await expect(runChecks(config, { checks: ["c"] })).rejects.toThrow("Unknown check: c");
   });
 
+  it("ends a command and everything it started when aborted", async () => {
+    const pidFile = join(root, "pid");
+    const command = `node -e "require('fs').writeFileSync('pid',String(process.pid));setTimeout(()=>{},60000)"`;
+    const controller = new AbortController();
+    const run = runChecks({ checks: [{ name: "A", command }] }, { cwd: root, signal: controller.signal });
+    const pid = await vi.waitFor(() => {
+      const text = readFileSync(pidFile, "utf8");
+      expect(text).not.toBe("");
+      return Number(text);
+    }, 20_000);
+    controller.abort();
+    expect((await run).results[0].status).toBe("not-run");
+    await vi.waitFor(() => expect(isAlive(pid)).toBe(false), 10_000);
+  });
+
   it("stops when aborted", async () => {
     const controller = new AbortController();
     const checks = [
@@ -275,33 +217,6 @@ describe("JS API", () => {
     const result = await runChecks({ checks }, { signal: controller.signal });
     expect(result.exitCode).toBe(1);
     expect(result.results[1].status).toBe("not-run");
-  });
-});
-
-describe("stop hook", { timeout: 30_000 }, () => {
-  it("blocks while checks fail, and lets the agent go when nothing changed or all pass", async () => {
-    vi.stubEnv("CLAUDE_PROJECT_DIR", root);
-    file("greenly.config.json", JSON.stringify({ checks: [{ name: "A", command: checkA }] }));
-    const blocked = await stopHook({});
-    expect(blocked).toMatchObject({ decision: "block" });
-    expect(JSON.stringify(blocked)).toContain("greenly a");
-
-    // Sent back, changed nothing: don't loop.
-    expect(await stopHook({ stop_hook_active: true })).toHaveProperty("systemMessage");
-    // Sent back and edited, still failing: keep going.
-    file("a.txt", "worse");
-    expect(await stopHook({ stop_hook_active: true })).toMatchObject({ decision: "block" });
-
-    file("a.txt", "good");
-    expect(await stopHook({ stop_hook_active: true })).toBeUndefined();
-    // Same files: answered from the saved result, without running the check.
-    const saved = manifest();
-    expect(await stopHook({})).toBeUndefined();
-    expect(manifest()).toBe(saved);
-  });
-
-  it("does nothing without a config", async () => {
-    expect(await stopHook({ cwd: root })).toBeUndefined();
   });
 });
 
@@ -324,6 +239,32 @@ describe("agent setup", () => {
     expect(JSON.stringify(updated)).toContain('"stop-hook"');
     expect(withStopHook(updated!)).toBe(updated);
     expect(withStopHook({ hooks: { Stop: "x" } })).toBeUndefined();
+  });
+});
+
+/** Moves the cursor up and clears everything below it. */
+const up = (n: number) => `\x1b[${n}A\x1b[0J`;
+
+describe("live lines", () => {
+  it("stay below what is printed, and are erased before it", () => {
+    let screen = "";
+    const write = vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      screen += String(chunk);
+      return true;
+    });
+    setLiveLines(["▶ A...", "▶ B..."]);
+    printAbove(() => void process.stdout.write("done\n"));
+    setLiveLines(["▶ B..."]);
+    setLiveLines([]);
+    printAbove(() => void process.stdout.write("end\n"));
+    write.mockRestore();
+    expect(screen).toBe(`▶ A...\n▶ B...\n${up(2)}done\n▶ A...\n▶ B...\n${up(2)}▶ B...\n${up(1)}end\n`);
+  });
+
+  it("need a real terminal", () => {
+    expect(canRedraw({}, true)).toBe(true);
+    expect(canRedraw({}, false)).toBe(false);
+    expect(canRedraw({ TERM: "dumb" }, true)).toBe(false);
   });
 });
 

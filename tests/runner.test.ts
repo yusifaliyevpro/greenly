@@ -8,6 +8,8 @@ vi.mock("node:child_process", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   spawn: vi.fn<() => void>(),
 }));
+// Covered by git-project.test.ts with real git, which is slow to start.
+vi.mock("../src/lib/git", () => ({ takeSnapshot: async () => undefined, fingerprint: () => undefined }));
 vi.mock("@clack/prompts", () => ({
   intro: vi.fn<() => void>(),
   outro: vi.fn<() => void>(),

@@ -41,6 +41,8 @@ Only `index.ts` and `cli.ts` live at the root of `src/`; everything else is in `
   that run, and must not run those checks again.
 - `src/lib/git.ts` - `takeSnapshot` (content hash of every non-ignored file), `fingerprint`, `changedFiles`.
   `undefined` when unsure, so a result is never wrongly called still valid.
+- `src/lib/live.ts` - the list of running checks at the bottom of a TTY in a parallel run. Anything printed while it
+  is shown must go through `printAbove`.
 - `src/lib/github.ts` - GitHub Actions output: log groups, one annotation per failed check, and the job summary
   table. On when `GITHUB_ACTIONS` is `true`, except inside another greenly's check (groups can't nest).
 - `src/lib/when.ts` - `detectEnvironment`, `splitByWhen`. Naming a check on the command line ignores `when`.
@@ -139,7 +141,7 @@ export default defineConfig({
 - `@clack/prompts` is used **only** for the interactive Yes/No fix `confirm` (default yes).
 - Non-interactive by default when `process.stdout.isTTY` is false (CI/agents never hang).
 - `OutputMode`: `stream` (normal terminals, CI), `compact` (AI agent terminals unless `--verbose`: no live
-  output, a line when a check starts and passes, a heartbeat every 30 seconds, the last `TAIL_LINES` of failing/warned output, log paths in the
+  output, one line per passing check, the last `TAIL_LINES` of failing/warned output, log paths in the
   summary), `json` (only a JSON report on stdout, also for errors before the run), `silent` (JS API,
   stop hook).
 - Every run saves output (stdout + stderr in arrival order, ANSI stripped) through `LogStore`, and `RunLock`

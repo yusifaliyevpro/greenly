@@ -156,14 +156,14 @@ describe("stale locks and release", () => {
     expect(onWait).toHaveBeenCalledWith({ pid: process.ppid, check: "typescript" }, true);
     writeRuns([]);
     await claim;
-  }, 20_000);
+  });
 
   it("doesn't wait for an unrelated process that got the pid of a killed run", async () => {
     // Our parent process started long after this run joined, so it can't be that run.
     writeRuns([saved("killed", process.ppid, true, Date.parse("2001-01-01"))]);
     const lock = await joinRun(true);
     expect(await lock.claim(["typescript"])).toBe("typescript");
-  }, 20_000);
+  });
 
   it("ends a command left running by a killed run", async () => {
     const orphan = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
@@ -173,7 +173,7 @@ describe("stale locks and release", () => {
     await joinRun(false);
     await ended;
     expect(isAlive(orphan.pid ?? 0)).toBe(false);
-  }, 20_000);
+  });
 
   it("leaves a process alone that only reuses the command's pid", async () => {
     const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
@@ -182,7 +182,7 @@ describe("stale locks and release", () => {
     await joinRun(false);
     expect(isAlive(other.pid ?? 0)).toBe(true);
     other.kill();
-  }, 20_000);
+  });
 
   it("a nested run doesn't wait for the full run that started it", async () => {
     const parent = await joinRun(true);
