@@ -2,6 +2,7 @@ import { execSync, spawn } from "node:child_process";
 import { stripVTControlCharacters } from "node:util";
 import { cancel, confirm, isCancel } from "@clack/prompts";
 import { colors, colorsEnabled } from "./colors";
+import type { RunLock } from "./lock";
 import { countLines, lineCount } from "./logs";
 import type { LogStore } from "./logs";
 import { checkSlug } from "./select";
@@ -27,6 +28,8 @@ export type RunOptions = {
   output?: OutputMode;
   /** Where each check's output is saved. Unset: nothing is saved. */
   logs?: LogStore;
+  /** Lets runs that share checks take turns on them. Unset: never waits. */
+  lock?: Pick<RunLock, "claim" | "done">;
 };
 
 /** `warned`: not clean, but not blocking (see `WarnReason`). `not-run`: skipped by `bail`. */
@@ -245,12 +248,13 @@ export function outputTail(output: string, logPath?: string): string {
 }
 
 /**
- * Run all checks sequentially. Output depends on `output` (see `OutputMode`),
+ * Run all checks one at a time, in order; a check that another greenly run is
+ * running right now is moved behind the free ones. Output depends on `output` (see `OutputMode`),
  * fixable checks prompt (via clack) before running, and each check's output is
  * saved to `logs` when given.
  */
 export async function runChecks(config: GreenlyConfig, options: RunOptions = {}): Promise<RunResult> {
-  const { autoFix = false, interactive = true, strict = false, bail = false, output = "stream", logs } = options;
+  const { autoFix = false, interactive = true, strict = false, bail = false, output = "stream", logs, lock } = options;
   const stream = output === "stream";
   const compact = output === "compact";
   const print = (text = "") => {
@@ -283,9 +287,16 @@ export async function runChecks(config: GreenlyConfig, options: RunOptions = {})
   const finish = (check: GreenlyCheck, result: CheckResult, durationMs: number, log: string, truncated: boolean) => {
     results.push({ ...result, durationMs: Math.round(durationMs), lines: countLines(log) });
     logs?.record(check, { status: result.status, reason: result.reason, durationMs, output: log, truncated });
+    lock?.done();
   };
 
-  for (const [index, check] of config.checks.entries()) {
+  const pending = [...config.checks];
+  while (pending.length > 0) {
+    const slug = await lock?.claim(pending.map((c) => checkSlug(c.name)));
+    const index = slug === undefined ? 0 : pending.findIndex((c) => checkSlug(c.name) === slug);
+    const [check] = pending.splice(index, 1);
+    logs?.start(check);
+
     if (stream) {
       console.log(colors.bold(colors.yellow(`▶ ${check.name}`)));
       console.log(`  ${colors.cyan(commandLine(check.command))}\n`);
@@ -377,12 +388,15 @@ export async function runChecks(config: GreenlyConfig, options: RunOptions = {})
     separator();
 
     if (bail && result.status === "failed") {
-      const skipped = config.checks.slice(index + 1);
-      for (const rest of skipped) results.push({ name: rest.name, status: "not-run" });
-      if (skipped.length > 0) print(colors.yellow(`Bailing after ${check.name} failed (--bail).\n`));
+      for (const rest of pending) results.push({ name: rest.name, status: "not-run" });
+      if (pending.length > 0) print(colors.yellow(`Bailing after ${check.name} failed (--bail).\n`));
       break;
     }
   }
+
+  // Waiting for another run can change the order, so report in config order.
+  const position = new Map(config.checks.map((c, i) => [c.name, i]));
+  results.sort((a, b) => (position.get(a.name) ?? 0) - (position.get(b.name) ?? 0));
 
   const passed = results.filter((r) => r.status === "passed" || r.status === "fixed").length;
   const warnedResults = results.filter((r) => r.status === "warned");
