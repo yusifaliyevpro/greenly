@@ -1,0 +1,71 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "greenly config",
+  "description": "Checks to run with greenly. Function commands, fixers and conditions need a .ts or .js config.",
+  "type": "object",
+  "required": ["checks"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Project name shown in the banner. Defaults to the package name, then the folder name."
+    },
+    "parallel": {
+      "description": "Run checks at the same time: true (up to 4 at once), or the maximum number. Off by default.",
+      "anyOf": [{ "type": "boolean" }, { "type": "integer", "minimum": 1 }]
+    },
+    "checks": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Ordered list of checks to run.",
+      "items": { "$ref": "#/definitions/check" }
+    }
+  },
+  "definitions": {
+    "environment": {
+      "enum": ["local", "ci", "agent"],
+      "description": "local: your own terminal. ci: the CI env var is set. agent: an AI agent's terminal."
+    },
+    "check": {
+      "type": "object",
+      "required": ["name", "command"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Label shown while running and in the summary. Must be unique."
+        },
+        "command": { "type": "string", "minLength": 1, "description": "Shell command to run." },
+        "onFail": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Shell command that fixes the check when it fails. The check runs again afterwards."
+        },
+        "optional": { "type": "boolean", "description": "A failure warns instead of failing the run." },
+        "ignoreWarnings": {
+          "type": "boolean",
+          "description": "Don't report warnings found in a passing command's output."
+        },
+        "timeout": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Stop and fail the check after this many milliseconds."
+        },
+        "when": {
+          "description": "Where the check runs. Everywhere by default.",
+          "anyOf": [
+            { "$ref": "#/definitions/environment" },
+            { "type": "array", "minItems": 1, "items": { "$ref": "#/definitions/environment" } }
+          ]
+        },
+        "parallel": {
+          "type": "boolean",
+          "description": "Set to false to never run this check at the same time as another one."
+        }
+      }
+    }
+  }
+}

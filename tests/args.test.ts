@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseArgs, parseLogsArgs, resolveMode } from "../src/lib/args";
+import { parseArgs, parseInitArgs, parseLogsArgs, resolveMode, stripSeparator } from "../src/lib/args";
 
 describe("parseArgs", () => {
   it("detects help and version", () => {
@@ -51,6 +51,7 @@ describe("resolveMode", () => {
       interactive: true,
       strict: false,
       bail: false,
+      parallel: undefined,
       output: "stream",
     });
     expect(resolveMode(parseArgs([]), false)).toEqual({
@@ -58,6 +59,7 @@ describe("resolveMode", () => {
       interactive: false,
       strict: false,
       bail: false,
+      parallel: undefined,
       output: "stream",
     });
   });
@@ -68,6 +70,7 @@ describe("resolveMode", () => {
       interactive: false,
       strict: false,
       bail: false,
+      parallel: undefined,
       output: "stream",
     });
   });
@@ -78,6 +81,7 @@ describe("resolveMode", () => {
       interactive: false,
       strict: false,
       bail: false,
+      parallel: undefined,
       output: "stream",
     });
   });
@@ -100,6 +104,23 @@ describe("new run flags", () => {
     expect(resolveMode(parseArgs([]), false, false).output).toBe("stream");
   });
 
+  it("never prompts an agent, even on a TTY", () => {
+    expect(resolveMode(parseArgs([]), true, true).interactive).toBe(false);
+  });
+
+  it("parses --parallel, its count, --no-parallel and --list", () => {
+    expect(parseArgs([]).parallel).toBeUndefined();
+    expect(parseArgs(["--parallel"]).parallel).toBe(true);
+    expect(parseArgs(["--parallel=3"])).toMatchObject({ parallel: 3, unknown: [] });
+    expect(parseArgs(["--no-parallel"]).parallel).toBe(false);
+    expect(parseArgs(["--parallel=x"]).unknown).toEqual(["--parallel=x"]);
+    expect(parseArgs(["--list"])).toMatchObject({ list: true, unknown: [] });
+  });
+
+  it("drops the -- that pnpm passes on", () => {
+    expect(stripSeparator(["--", "--failed"])).toEqual(["--failed"]);
+  });
+
   it("never prompts with --json", () => {
     expect(resolveMode(parseArgs(["--json"]), true, true)).toMatchObject({ output: "json", interactive: false });
   });
@@ -118,5 +139,18 @@ describe("parseLogsArgs", () => {
 
   it("rejects unknown flags", () => {
     expect(parseLogsArgs(["--tail", "5"]).unknown).toEqual(["--tail"]);
+  });
+});
+
+describe("parseInitArgs", () => {
+  it("parses flags and values in both forms", () => {
+    const args = parseInitArgs(["--yes", "--checks", "oxlint, vitest", "--ext=.json", "--no-install", "--agents"]);
+    expect(args).toMatchObject({ yes: true, checks: ["oxlint", "vitest"], ext: "json", install: false, agents: true });
+    expect(args.unknown).toEqual([]);
+  });
+
+  it("reports unknown flags and missing values", () => {
+    expect(parseInitArgs(["--chekcs", "x"]).unknown).toEqual(["--chekcs", "x"]);
+    expect(parseInitArgs(["--ext", "--yes"])).toMatchObject({ missing: ["--ext"], yes: true });
   });
 });

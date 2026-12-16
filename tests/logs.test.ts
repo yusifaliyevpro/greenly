@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LogStore, countLines, lineCount, logFileName, needsRerun, readManifest } from "../src/lib/logs";
-import { logBody, showLogs, timeAgo } from "../src/lib/show-logs";
+import { freshnessText, logBody, showLogs, timeAgo } from "../src/lib/show-logs";
 import type { GreenlyCheck } from "../src/lib/types";
 
 let root: string;
@@ -38,7 +38,9 @@ describe("helpers", () => {
 
   it("makes safe log file names", () => {
     expect(logFileName("expo-doctor")).toBe("expo-doctor.log");
-    expect(logFileName("a/b:c")).toBe("a_b_c.log");
+    expect(logFileName("a/b:c")).toMatch(/^a_b_c-[0-9a-f]{6}\.log$/);
+    expect(logFileName("a/b")).not.toBe(logFileName("a:b"));
+    expect(logFileName("şəkil")).toBe("şəkil.log");
   });
 
   it("strips greenly's header from a log", () => {
@@ -138,11 +140,52 @@ describe("LogStore", () => {
     expect(needsRerun(readManifest(dir)!)).toEqual(["oxlint", "tests"]);
   });
 
+  it("compares results with the last run", () => {
+    const first = new LogStore(dir, root);
+    first.begin(checks, checks, true);
+    first.record(checks[0], { ...done, status: "failed", output: "" });
+    first.record(checks[1], { ...done, status: "failed", output: "" });
+    first.record(checks[2], { ...done, status: "passed", output: "" });
+    const second = new LogStore(dir, root);
+    second.begin(checks, checks, true);
+    const diff = second.diff([
+      { slug: "typescript", status: "fixed" },
+      { slug: "oxlint", status: "failed" },
+      { slug: "tests", status: "failed" },
+      { slug: "new-check", status: "failed" },
+    ]);
+    expect(diff).toEqual({ nowPassing: ["typescript"], newlyFailing: ["tests"], stillFailing: ["oxlint"] });
+  });
+
   it("returns null for a missing or broken manifest", () => {
     expect(readManifest(dir)).toBeNull();
     new LogStore(dir, root).begin(checks, checks, true);
     writeFileSync(join(dir, "last-run.json"), "{not json");
     expect(readManifest(dir)).toBeNull();
+  });
+});
+
+const entry = (slug: string, files: string | undefined, status: "passed" | "not-run" = "passed") => ({
+  name: slug,
+  slug,
+  command: "x",
+  status,
+  file: "",
+  lines: 0,
+  truncated: false,
+  files,
+});
+
+describe("freshnessText", () => {
+  it("tells which results still hold", () => {
+    expect(freshnessText([entry("a", "1"), entry("b", "1")], "1")).toContain("No file has changed since, so");
+    expect(freshnessText([entry("a", "1"), entry("b", "0")], "1")).toMatch(/still hold: a$/);
+    expect(freshnessText([entry("a", "0")], "1")).toContain("Files have changed");
+  });
+
+  it("says nothing outside git or when nothing ran", () => {
+    expect(freshnessText([entry("a", undefined)], undefined)).toBe("");
+    expect(freshnessText([entry("a", "1", "not-run")], "1")).toBe("");
   });
 });
 
@@ -163,30 +206,30 @@ describe("showLogs", () => {
 
   const args = { help: false, failed: false, json: false, names: [] as string[], unknown: [] };
 
-  it("summarizes the last run without printing log contents", () => {
-    expect(showLogs(args, root)).toBe(0);
+  it("summarizes the last run without printing log contents", async () => {
+    expect(await showLogs(args, root)).toBe(0);
     const text = out.join("\n");
     expect(text).toContain("typescript");
     expect(text).toContain("node_modules/.cache/greenly/logs/oxlint.log");
     expect(text).not.toContain("lint error");
   });
 
-  it("prints a named check's log", () => {
-    expect(showLogs({ ...args, names: ["oxlint"] }, root)).toBe(0);
+  it("prints a named check's log", async () => {
+    expect(await showLogs({ ...args, names: ["oxlint"] }, root)).toBe(0);
     expect(out.join("\n")).toContain("lint error");
   });
 
-  it("prints failed and not-run checks with --failed", () => {
-    expect(showLogs({ ...args, failed: true }, root)).toBe(0);
+  it("prints failed and not-run checks with --failed", async () => {
+    expect(await showLogs({ ...args, failed: true }, root)).toBe(0);
     const text = out.join("\n");
     expect(text).toContain("lint error");
     expect(text).toContain("Tests");
     expect(text).not.toContain("fine");
   });
 
-  it("errors for an unknown check or no saved run", () => {
-    expect(showLogs({ ...args, names: ["nope"] }, root)).toBe(1);
+  it("errors for an unknown check or no saved run", async () => {
+    expect(await showLogs({ ...args, names: ["nope"] }, root)).toBe(1);
     rmSync(dir, { recursive: true, force: true });
-    expect(showLogs(args, root)).toBe(1);
+    expect(await showLogs(args, root)).toBe(1);
   });
 });

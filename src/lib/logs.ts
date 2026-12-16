@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join, relative } from "node:path";
 import { withGuard, writeAtomic } from "./guard";
@@ -25,6 +26,8 @@ export type LogEntry = {
   lines: number;
   /** Whether earlier output was dropped (only the last 1 MiB is kept). */
   truncated: boolean;
+  /** Fingerprint of the project's files the check ran on. Unset outside git. */
+  files?: string;
 };
 
 export type Manifest = {
@@ -42,7 +45,11 @@ export type RecordInput = {
   /** Output, already stripped of ANSI codes. */
   output: string;
   truncated: boolean;
+  files?: string;
 };
+
+/** How this run's failures compare with each check's last result, by slug. */
+export type RunDiff = { nowPassing: string[]; newlyFailing: string[]; stillFailing: string[] };
 
 /** Checks the next `--failed` run should pick: failed, warned or not run. */
 export function needsRerun(manifest: Manifest): string[] {
@@ -60,9 +67,10 @@ export function lineCount(n: number): string {
   return `${n} line${n === 1 ? "" : "s"}`;
 }
 
-/** Safe file name for a check's log. */
+/** Safe file name for a check's log. A replaced character adds a hash, so "a/b" and "a:b" don't share a file. */
 export function logFileName(slug: string): string {
-  return `${slug.replace(/[^a-z0-9._-]/g, "_")}.log`;
+  const safe = slug.replace(/[^\p{L}\p{N}._-]/gu, "_");
+  return safe === slug ? `${safe}.log` : `${safe}-${createHash("sha256").update(slug).digest("hex").slice(0, 6)}.log`;
 }
 
 /** Display form of a check's command. */
@@ -98,6 +106,8 @@ export function readManifest(dir: string): Manifest | null {
 export class LogStore {
   /** This run's entries, by slug. */
   private readonly own = new Map<string, LogEntry>();
+  /** Each check's entry from before this run, by slug. */
+  private previous = new Map<string, LogEntry>();
   /** Every configured check, in manifest order. */
   private order: string[] = [];
   private updatedAt = "";
@@ -105,7 +115,7 @@ export class LogStore {
   /** `displayBase`: folder log paths are shown relative to (where greenly was started). */
   constructor(
     readonly dir: string,
-    private readonly displayBase: string = process.cwd(),
+    readonly displayBase: string = process.cwd(),
   ) {}
 
   /**
@@ -116,6 +126,7 @@ export class LogStore {
     this.order = all.map((c) => checkSlug(c.name));
     this.updatedAt = new Date().toISOString();
     this.own.clear();
+    this.previous = new Map((readManifest(this.dir)?.checks ?? []).map((e) => [e.slug, e]));
     for (const check of selected) {
       const slug = checkSlug(check.name);
       this.own.set(slug, {
@@ -146,6 +157,23 @@ export class LogStore {
     });
   }
 
+  /** A check's result from before this run. */
+  previousEntry(slug: string): LogEntry | undefined {
+    return this.previous.get(slug);
+  }
+
+  /** Compare this run's results with the last ones. Checks without an earlier result are left out. */
+  diff(results: readonly { slug: string; status: LogStatus }[]): RunDiff {
+    const diff: RunDiff = { nowPassing: [], newlyFailing: [], stillFailing: [] };
+    for (const { slug, status } of results) {
+      const before = this.previous.get(slug)?.status;
+      if (before === undefined || before === "not-run" || status === "not-run") continue;
+      if (status === "failed") (before === "failed" ? diff.stillFailing : diff.newlyFailing).push(slug);
+      else if (before === "failed") diff.nowPassing.push(slug);
+    }
+    return diff;
+  }
+
   /** Absolute path of a check's log file. */
   pathFor(slug: string): string {
     return join(this.dir, "logs", logFileName(slug));
@@ -168,6 +196,7 @@ export class LogStore {
       finishedAt: new Date().toISOString(),
       lines: countLines(input.output),
       truncated: input.truncated,
+      files: input.files,
     });
     const header =
       `# greenly: ${check.name}, ${input.status}${input.reason ? ` (${input.reason})` : ""}, ` +

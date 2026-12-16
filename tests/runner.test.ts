@@ -6,13 +6,13 @@ import { type MockInstance, beforeEach, describe, expect, it, vi } from "vitest"
 
 vi.mock("node:child_process", async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  execSync: vi.fn<() => void>(),
   spawn: vi.fn<() => void>(),
 }));
 vi.mock("@clack/prompts", () => ({
   intro: vi.fn<() => void>(),
   outro: vi.fn<() => void>(),
   cancel: vi.fn<() => void>(),
+  CANCEL_SYMBOL: Symbol("cancel"),
   confirm: vi.fn<() => void>(),
   isCancel: (v: unknown) => typeof v === "symbol",
   log: {
@@ -24,13 +24,12 @@ vi.mock("@clack/prompts", () => ({
   },
 }));
 
-import { ChildProcess, execSync, spawn } from "node:child_process";
-import { confirm } from "@clack/prompts";
+import { ChildProcess, spawn } from "node:child_process";
+import { CANCEL_SYMBOL as CANCELLED, confirm } from "@clack/prompts";
 import { LogStore } from "../src/lib/logs";
 import { runChecks } from "../src/lib/runner";
 import type { GreenlyConfig } from "../src/lib/types";
 
-const mockExec = vi.mocked(execSync);
 const mockSpawn = vi.mocked(spawn);
 const mockConfirm = vi.mocked(confirm);
 let stdoutWrite: MockInstance;
@@ -59,6 +58,9 @@ function fakeChild(code: number, stdout = "", stderr = ""): ChildProcess {
   return child;
 }
 
+/** Whether the "fixup" command ran: "fail-once" passes after it. */
+let fixed = false;
+
 // A command "fails" when its text contains "fail", and prints lint warnings when it contains "warn".
 beforeEach(() => {
   vi.clearAllMocks();
@@ -66,11 +68,13 @@ beforeEach(() => {
   vi.spyOn(console, "log").mockImplementation(() => {});
   stdoutWrite = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
   stderrWrite = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-  mockExec.mockImplementation((cmd: string) => {
-    if (cmd.includes("fail")) throw new Error(`command failed: ${cmd}`);
-    return Buffer.from("");
-  });
+  fixed = false;
   mockSpawn.mockImplementation((cmd: string) => {
+    if (cmd === "fixup") {
+      fixed = true;
+      return fakeChild(0);
+    }
+    if (cmd === "fail-once" && fixed) return fakeChild(0);
     if (cmd.includes("fail")) return fakeChild(1, "", "boom\n");
     if (cmd.includes("stderr-warn")) {
       return fakeChild(0, "Found 0 warnings and 0 errors.\n", `${NODE_WARNING}\nWARN 2 warnings from a dependency\n`);
@@ -117,7 +121,6 @@ describe("runChecks", () => {
 
   it("does not shell out for a function command", async () => {
     await runChecks(config([{ name: "A", command: () => {} }]), { interactive: false });
-    expect(mockExec).not.toHaveBeenCalled();
     expect(mockSpawn).not.toHaveBeenCalled();
   });
 
@@ -196,7 +199,7 @@ describe("runChecks", () => {
       autoFix: true,
       interactive: false,
     });
-    expect(mockExec).not.toHaveBeenCalled();
+    expect(mockSpawn).toHaveBeenCalledOnce();
   });
 
   it("fails a non-optional check with no fixer", async () => {
@@ -215,13 +218,13 @@ describe("runChecks", () => {
   });
 
   it("auto-runs a string fixer with autoFix and marks it fixed", async () => {
-    const result = await runChecks(config([{ name: "A", command: "fail", onFail: "fixup" }]), {
+    const result = await runChecks(config([{ name: "A", command: "fail-once", onFail: "fixup" }]), {
       autoFix: true,
       interactive: false,
     });
     expect(result.exitCode).toBe(0);
     expect(result.results[0].status).toBe("fixed");
-    expect(mockExec).toHaveBeenCalledWith("fixup", expect.anything());
+    expect(mockSpawn.mock.calls.map(([cmd]) => cmd)).toEqual(["fail-once", "fixup", "fail-once"]);
   });
 
   it("records failure when the fixer itself fails", async () => {
@@ -234,8 +237,10 @@ describe("runChecks", () => {
   });
 
   it("invokes an onFail function", async () => {
-    const fix = vi.fn<() => Promise<void>>(async () => {});
-    const result = await runChecks(config([{ name: "A", command: "fail", onFail: fix }]), {
+    const fix = vi.fn<() => Promise<void>>(async () => {
+      fixed = true;
+    });
+    const result = await runChecks(config([{ name: "A", command: "fail-once", onFail: fix }]), {
       autoFix: true,
       interactive: false,
     });
@@ -263,11 +268,35 @@ describe("runChecks", () => {
 
   it("prompts in interactive mode and fixes on yes", async () => {
     mockConfirm.mockResolvedValue(true);
-    const result = await runChecks(config([{ name: "A", command: "fail", onFail: "fixup" }]), {
+    const result = await runChecks(config([{ name: "A", command: "fail-once", onFail: "fixup" }]), {
       interactive: true,
     });
     expect(mockConfirm).toHaveBeenCalledOnce();
     expect(result.results[0].status).toBe("fixed");
+  });
+
+  it("still fails when the fixer succeeds but the check doesn't pass", async () => {
+    const result = await runChecks(config([{ name: "A", command: "fail", onFail: "fixup" }]), {
+      autoFix: true,
+      interactive: false,
+    });
+    expect(result.results[0].status).toBe("failed");
+    expect(result.exitCode).toBe(1);
+  });
+
+  it("prints the summary and the checks that didn't run when a prompt is cancelled", async () => {
+    mockConfirm.mockResolvedValue(CANCELLED);
+    const result = await runChecks(
+      config([
+        { name: "A", command: "fail", optional: true, onFail: "fixup" },
+        { name: "B", command: "ok" },
+      ]),
+    );
+    expect(result.results.map((r) => r.status)).toEqual(["warned", "not-run"]);
+    expect(result.exitCode).toBe(1);
+    const logged = stripVTControlCharacters(vi.mocked(console.log).mock.calls.flat().join("\n"));
+    expect(logged).toContain("Not run:\n  • B");
+    expect(logged).not.toContain("No failures");
   });
 
   it("prompts in interactive mode and skips on no", async () => {
@@ -300,7 +329,7 @@ describe("runChecks", () => {
 
   it("does not hang with --yes even with a fixable failure", async () => {
     mockConfirm.mockReturnValue(new Promise(() => {}));
-    const result = await runChecks(config([{ name: "A", command: "fail", onFail: "fixup" }]), {
+    const result = await runChecks(config([{ name: "A", command: "fail-once", onFail: "fixup" }]), {
       autoFix: true,
       interactive: false,
     });

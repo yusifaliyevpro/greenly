@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -30,11 +31,11 @@ async function runAll(slugs: string[]): Promise<string[]> {
   const pending = [...slugs];
   const order: string[] = [];
   while (pending.length > 0) {
-    const slug = await lock.claim(pending);
+    const slug = (await lock.claim(pending)) ?? "";
     pending.splice(pending.indexOf(slug), 1);
     order.push(slug);
     await pause(5);
-    lock.done();
+    lock.done(slug);
   }
   lock.release();
   return order;
@@ -43,6 +44,15 @@ async function runAll(slugs: string[]): Promise<string[]> {
 function writeRuns(runs: object[]): void {
   writeFileSync(join(dir, RUNS_FILE), JSON.stringify(runs));
 }
+
+/** A run entry as another process saves it. */
+const saved = (id: string, pid: number, full: boolean, joinedAt = Date.now()) => ({
+  id,
+  pid,
+  joinedAt,
+  full,
+  running: [{ slug: "typescript" }],
+});
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "greenly-lock-"));
@@ -70,7 +80,7 @@ describe("named runs", () => {
     await first.claim(["typescript"]);
 
     expect(await second.claim(["typescript", "oxlint"])).toBe("oxlint");
-    second.done();
+    second.done("oxlint");
     expect(onWait).not.toHaveBeenCalled();
 
     const shared = second.claim(["typescript"]);
@@ -78,7 +88,7 @@ describe("named runs", () => {
     expect(onWait).toHaveBeenCalledExactlyOnceWith({ pid: process.pid, check: "typescript" }, true);
 
     // Released by the other run's check ending, not by that run ending.
-    first.done();
+    first.done("typescript");
     expect(await shared).toBe("typescript");
     expect(await first.claim(["tests"])).toBe("tests");
   });
@@ -102,7 +112,7 @@ describe("full runs", () => {
     expect(await settled(second)).toBe(false);
     expect(onWait).toHaveBeenCalledExactlyOnceWith({ pid: process.pid, check: "typescript" }, false);
 
-    first.done();
+    first.done("typescript");
     expect(await settled(second)).toBe(false);
     first.release();
     await second;
@@ -125,10 +135,10 @@ describe("full runs", () => {
 describe("stale locks and release", () => {
   it("ignores and drops runs left by dead processes", async () => {
     writeRuns([
-      { id: "dead-full", pid: 999999999, full: true, check: "typescript" },
-      { id: "dead-named", pid: 999999998, full: false, check: "typescript" },
+      saved("dead-full", 999999999, true),
+      saved("dead-named", 999999998, false),
       // Our own pid, but from an earlier process that had the same one.
-      { id: "reused", pid: process.pid, full: true, check: "typescript" },
+      saved("reused", process.pid, true),
     ]);
     const onWait = onWaitMock();
     const lock = await joinRun(false, onWait);
@@ -138,7 +148,7 @@ describe("stale locks and release", () => {
   });
 
   it("waits for a live process", async () => {
-    writeRuns([{ id: "other", pid: process.ppid, full: false, check: "typescript" }]);
+    writeRuns([saved("other", process.ppid, false)]);
     const onWait = onWaitMock();
     const lock = await joinRun(false, onWait);
     const claim = lock.claim(["typescript"]);
@@ -146,6 +156,50 @@ describe("stale locks and release", () => {
     expect(onWait).toHaveBeenCalledWith({ pid: process.ppid, check: "typescript" }, true);
     writeRuns([]);
     await claim;
+  }, 20_000);
+
+  it("doesn't wait for an unrelated process that got the pid of a killed run", async () => {
+    // Our parent process started long after this run joined, so it can't be that run.
+    writeRuns([saved("killed", process.ppid, true, Date.parse("2001-01-01"))]);
+    const lock = await joinRun(true);
+    expect(await lock.claim(["typescript"])).toBe("typescript");
+  }, 20_000);
+
+  it("ends a command left running by a killed run", async () => {
+    const orphan = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    const ended = new Promise((r) => orphan.on("close", r));
+    const running = [{ slug: "typescript", pid: orphan.pid, startedAt: Date.now() }];
+    writeRuns([{ ...saved("killed", 999999999, false), running }]);
+    await joinRun(false);
+    await ended;
+    expect(isAlive(orphan.pid ?? 0)).toBe(false);
+  }, 20_000);
+
+  it("leaves a process alone that only reuses the command's pid", async () => {
+    const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    const running = [{ slug: "typescript", pid: other.pid, startedAt: Date.parse("2001-01-01") }];
+    writeRuns([{ ...saved("killed", 999999999, false), running }]);
+    await joinRun(false);
+    expect(isAlive(other.pid ?? 0)).toBe(true);
+    other.kill();
+  }, 20_000);
+
+  it("a nested run doesn't wait for the full run that started it", async () => {
+    const parent = await joinRun(true);
+    await parent.claim(["tests"]);
+    const nested = await RunLock.join(dir, { full: false, onWait: noWait, nested: true });
+    open.push(nested);
+    expect(await nested.claim(["oxlint"])).toBe("oxlint");
+  });
+
+  it("stops waiting for a check when aborted", async () => {
+    const first = await joinRun(false);
+    await first.claim(["tests"]);
+    const second = await joinRun(false);
+    const controller = new AbortController();
+    const claim = second.claim(["tests"], controller.signal);
+    controller.abort();
+    expect(await claim).toBeUndefined();
   });
 
   it("survives a broken runs file", async () => {

@@ -23,6 +23,7 @@ export default defineConfig([
     outputOptions: {
       entryFileNames: "cli.js",
       comments: false,
+      codeSplitting: false,
     },
   },
 ]);

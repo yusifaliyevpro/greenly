@@ -126,4 +126,21 @@ describe("two greenly processes in one project", { timeout: 30_000 }, () => {
     expect(two.code).toBe(0);
     expect(two.stderr).not.toContain("waiting");
   });
+
+  it("end the command a killed run left behind", async () => {
+    const slow = `node -e "const f=require('fs');f.writeFileSync('started','');setTimeout(()=>f.writeFileSync('late',''),8000)"`;
+    const checks = [
+      { name: "Slow", command: slow },
+      { name: "B", command: "echo b" },
+    ];
+    writeFileSync(join(root, "greenly.config.json"), JSON.stringify({ checks }));
+    const one = greenly("one", "slow");
+    await until(() => existsSync(join(root, "started")));
+    const started = Date.now();
+    one.child.kill("SIGKILL");
+    await one.done;
+    expect((await greenly("two", "b").done).code).toBe(0);
+    await sleep(Math.max(0, 9500 - (Date.now() - started)));
+    expect(existsSync(join(root, "late"))).toBe(false);
+  });
 });

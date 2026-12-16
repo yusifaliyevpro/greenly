@@ -27,6 +27,15 @@ describe("hasWarnings", () => {
     expect(hasWarnings("\x1b[33m✖ 2 problems (0 errors, 2 warnings)\x1b[0m")).toBe(true);
   });
 
+  it("detects Biome's, Clippy's and React Doctor's summaries", () => {
+    expect(hasWarnings("Checked 12 files in 8ms. No fixes applied.\nFound 2 warnings.")).toBe(true);
+    expect(hasWarnings('warning: `app` (bin "app") generated 1 warning')).toBe(true);
+    expect(hasWarnings("3 issues\nPerformance: 2 warnings\n\n⚠ Avoid inline functions ×2")).toBe(true);
+    expect(hasWarnings("2 issues\nBugs: 1 error, 1 warning")).toBe(true);
+    expect(hasWarnings("✔ No issues found!")).toBe(false);
+    expect(hasWarnings("1 issue\nBugs: 1 error")).toBe(false);
+  });
+
   it("ignores Node's own process warnings", () => {
     const node =
       "(node:25260) [MODULE_TYPELESS_PACKAGE_JSON] Warning: Module type of file:///C:/proj/oxfmt.config.ts?cache=1790963441622 is not specified.\n" +
