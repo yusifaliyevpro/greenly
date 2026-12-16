@@ -141,16 +141,33 @@ export function resolveParallel(value: boolean | number | undefined): number {
   return Math.max(1, Math.floor(value));
 }
 
-/** Split checks into groups that run one after another. A `parallel: false` check gets its own. */
-export function parallelGroups(checks: readonly GreenlyCheck[]): GreenlyCheck[][] {
-  const groups: GreenlyCheck[][] = [];
-  let open = false;
-  for (const check of checks) {
-    if (open && check.parallel !== false) groups[groups.length - 1].push(check);
-    else groups.push([check]);
-    open = check.parallel !== false;
+/** Checks that run together, at the same time or one by one. */
+export type CheckGroup = { checks: GreenlyCheck[]; parallel: boolean };
+
+/**
+ * How to run the checks of a config: groups that run one after another, and the
+ * most checks to run at once in a parallel one. `override` is `--parallel[=n]` or
+ * `--no-parallel`. With parallel on, every check takes part except those with
+ * `parallel: false`; otherwise only neighbors with `parallel: true` do.
+ */
+export function planGroups(
+  config: GreenlyConfig,
+  override?: boolean | number,
+): { groups: CheckGroup[]; limit: number } {
+  const setting = override ?? config.parallel;
+  const on = setting !== undefined && setting !== false;
+  const marked = override !== false && config.checks.some((c) => c.parallel === true);
+  const limit = resolveParallel(on ? setting : marked);
+  const groups: CheckGroup[] = [];
+  for (const check of config.checks) {
+    const parallel = limit > 1 && (on ? check.parallel !== false : check.parallel === true);
+    const last = groups.at(-1);
+    if (last?.parallel === parallel) last.checks.push(check);
+    else groups.push({ checks: [check], parallel });
   }
-  return groups;
+  // A check without company runs the normal way, with live output.
+  for (const group of groups) if (group.checks.length === 1) group.parallel = false;
+  return { groups, limit };
 }
 
 /** How the check's command is shown under its name. */
@@ -232,8 +249,9 @@ export async function runChecks(config: GreenlyConfig, options: RunOptions = {})
   const { autoFix = false, interactive = true, strict = false, bail = false, output = "stream", logs, lock } = options;
   const { skipped = [], invocation = "greenly", github = false } = options;
   const cwd = resolve(options.cwd ?? process.cwd());
-  const limit = resolveParallel(options.parallel ?? config.parallel);
-  const parallel = limit > 1 && config.checks.length > 1;
+  const { groups, limit } = planGroups(config, options.parallel);
+  /** Whether the current group runs its checks at the same time. */
+  let parallel = false;
   const stream = output === "stream";
   const compact = output === "compact";
   const visible = stream || compact;
@@ -335,10 +353,10 @@ export async function runChecks(config: GreenlyConfig, options: RunOptions = {})
 
   const grouped = github && stream;
   /** In a parallel run in your own terminal, the running checks are listed below the finished ones. */
-  const live = stream && parallel && !github && canRedraw(process.env, process.stdout.isTTY ?? false);
+  const canListRunning = stream && !github && canRedraw(process.env, process.stdout.isTTY ?? false);
   const listed = new Set<string>();
   const showRunning = () => {
-    if (live) setLiveLines([...listed].map((running) => `▶ ${running}...`));
+    if (canListRunning && parallel) setLiveLines([...listed].map((running) => `▶ ${running}...`));
   };
   /** Name and command of a check, above its output. On GitHub this opens a collapsed group. */
   const printHeader = (check: GreenlyCheck) => {
@@ -488,8 +506,9 @@ export async function runChecks(config: GreenlyConfig, options: RunOptions = {})
   };
 
   const mayFix = autoFix || interactive;
-  for (const group of parallel ? parallelGroups(config.checks) : [config.checks]) {
-    const pending = [...group];
+  for (const group of groups) {
+    parallel = group.parallel;
+    const pending = [...group.checks];
     const running = new Set<Promise<void>>();
     /** Fixers edit files, so in a parallel run they wait until no other check is reading them. */
     const toFix: { check: GreenlyCheck; attempt: Attempt }[] = [];
@@ -509,7 +528,7 @@ export async function runChecks(config: GreenlyConfig, options: RunOptions = {})
         }
         listed.delete(check.name);
         // Cleared while this check's block is printed, and back below it in the end.
-        if (live) setLiveLines([]);
+        if (canListRunning) setLiveLines([]);
         if (stream && parallel) printHeader(check);
         report(check, attempt, !parallel);
 
@@ -537,7 +556,7 @@ export async function runChecks(config: GreenlyConfig, options: RunOptions = {})
     };
 
     while (pending.length > 0 && !signal.aborted) {
-      if (running.size >= limit) {
+      if (running.size >= (parallel ? limit : 1)) {
         await Promise.race(running);
         continue;
       }

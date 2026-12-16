@@ -114,7 +114,7 @@ export default defineConfig({
 - `onFail` is `string | (ctx) => void | Promise<void>`; prompted Yes/No before running.
 - `optional: true` warns on failure but never fails the overall run.
 - `timeout` (ms), `when` (`local` / `ci` / `agent`, an array or a function), `parallel` (top level: `true` or a number;
-  per check: `false` to run alone).
+  per check: `true` to run with neighbors that have it too, `false` to run alone).
 - The repo dogfoods itself via its own `greenly.config.ts`; that `import "greenly"` resolves through
   the package's own `exports` (Node self-referencing) after a build.
 - `greenly.config.ts` stays minimal (only the `defineConfig` export). Custom function checks live in
@@ -133,7 +133,8 @@ export default defineConfig({
   with `ignoreWarnings: true`. Oxlint's compact output under AI agents comes from agent env vars
   (`CLAUDECODE`, `AI_AGENT`), not from the pipe.
 - A fixer exiting 0 proves nothing: the check runs again, and only a pass makes it `fixed`.
-- In a parallel run fixers wait until the group's other checks are done. `parallel: false` splits groups.
+- In a parallel run fixers wait until the group's other checks are done. `planGroups`
+  splits the checks into parallel and one-by-one groups, in config order.
 - Prompts need a TTY on stdin and stdout, and no agent.
 - Captured stdout/stderr are `TailBuffer`s (last 1 MiB), so huge output can't grow memory.
 - Output style mirrors the original `pr-checks.ts` (bold cyan banner, `> name`, `$ cmd`,

@@ -63,7 +63,7 @@
         },
         "parallel": {
           "type": "boolean",
-          "description": "Set to false to never run this check at the same time as another one."
+          "description": "true: run at the same time as neighboring checks that also have true. false: always run alone."
         }
       }
     }

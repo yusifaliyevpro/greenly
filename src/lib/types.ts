@@ -76,8 +76,9 @@ export type GreenlyCheck = {
    */
   when?: CheckEnvironment | CheckEnvironment[] | ((env: EnvironmentInfo) => boolean);
   /**
-   * Set to `false` to never run this check at the same time as another one in
-   * a parallel run. It runs after the checks before it and before the ones after it.
+   * `true`: run this check at the same time as its neighbors that also have
+   * `true`, without turning parallel on for the others. `false`: run it alone,
+   * after the checks before it and before the ones after it, also in a parallel run.
    */
   parallel?: boolean;
 };
@@ -91,7 +92,8 @@ export type GreenlyConfig = {
   name?: string;
   /**
    * Run checks at the same time: `true` (up to 4 at once), or the maximum
-   * number. Off by default. `--parallel` and `--no-parallel` override it.
+   * number. Off by default, except for checks with their own `parallel: true`.
+   * `--parallel` and `--no-parallel` override it.
    */
   parallel?: boolean | number;
   /** Ordered list of checks to run. */

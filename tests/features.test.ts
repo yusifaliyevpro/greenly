@@ -10,7 +10,7 @@ import { isAlive } from "../src/lib/guard";
 import { canRedraw, printAbove, setLiveLines } from "../src/lib/live";
 import { nestedEnv, parentChecks } from "../src/lib/nested";
 import { descendants } from "../src/lib/process-tree";
-import { parallelGroups, resolveParallel } from "../src/lib/runner";
+import { planGroups, resolveParallel } from "../src/lib/runner";
 import { suggest } from "../src/lib/suggest";
 import type { GreenlyCheck } from "../src/lib/types";
 import { detectEnvironment, splitByWhen } from "../src/lib/when";
@@ -32,8 +32,6 @@ const chatty = (name: string) => ({
     throw new Error("x");
   },
 });
-const grouped = (name: string, parallel?: boolean) => ({ name, command: "x", parallel });
-
 beforeEach(() => {
   root = realpathSync.native(mkdtempSync(join(tmpdir(), "greenly-features-")));
   file("a.txt", "bad");
@@ -123,9 +121,41 @@ describe("parallel", () => {
     expect(notRun).toBe(2);
   });
 
-  it("gives parallel: false checks a group of their own", () => {
-    const groups = parallelGroups([grouped("a"), grouped("b"), grouped("c", false), grouped("d"), grouped("e")]);
-    expect(groups.map((g) => g.map((c) => c.name).join(""))).toEqual(["ab", "c", "de"]);
+  it.each([
+    // [config, flag, per check, groups: "+" runs at the same time, "-" one by one]
+    ["off", undefined, undefined, "?????", "-abcde"],
+    ["only some checks marked", undefined, undefined, "yyy??", "+abc -de"],
+    ["marked checks apart", undefined, undefined, "y?yy?", "-a -b +cd -e"],
+    ["on, one check alone", true, undefined, "??n??", "+ab -c +de"],
+    ["on, marks change nothing", true, undefined, "yyy??", "+abcde"],
+    ["config false, some marked", false, undefined, "yy???", "+ab -cde"],
+    ["--no-parallel", true, false, "yyy??", "-abcde"],
+    ["--parallel", undefined, true, "???nn", "+abc -de"],
+    ["--parallel=1", true, 1, "yyy??", "-abcde"],
+  ])("plans groups: %s", (_name, parallel, flag, marks, expected) => {
+    const value: Record<string, boolean | undefined> = { y: true, n: false };
+    const checks = ["a", "b", "c", "d", "e"].map((name, i) => ({ name, command: "x", parallel: value[marks[i]] }));
+    const { groups } = planGroups({ checks, parallel }, flag);
+    const text = groups.map((g) => (g.parallel ? "+" : "-") + g.checks.map((c) => c.name).join("")).join(" ");
+    expect(text).toBe(expected);
+  });
+
+  it("runs only marked neighbors at the same time", async () => {
+    let now = 0;
+    const seen: Record<string, number> = {};
+    const check = (name: string, parallel?: boolean) => ({
+      name,
+      parallel,
+      command: async () => {
+        now++;
+        await sleep(40);
+        seen[name] = now;
+        await sleep(40);
+        now--;
+      },
+    });
+    await runChecks({ checks: [check("A", true), check("B", true), check("C"), check("D")] });
+    expect(seen).toEqual({ A: 2, B: 2, C: 1, D: 1 });
   });
 
   it("resolves the number of checks at once", () => {

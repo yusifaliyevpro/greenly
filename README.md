@@ -94,11 +94,21 @@ Or wire it into your scripts so `pnpm check` works too:
 
 ### Parallel runs
 
-`greenly --parallel` (or `parallel: true` in the config) runs up to 4 checks at the same time; `--parallel=8` or `parallel: 8` sets the number.
+`greenly --parallel` (or `parallel: true` in the config) runs up to 4 checks at the same time; `--parallel=8` or `parallel: 8` sets the number. To run only some checks at the same time, put `parallel: true` on those instead:
+
+```ts
+checks: [
+  { name: "TypeScript", command: "pnpm tsc --noEmit", parallel: true }, // these two run together
+  { name: "Lint", command: "pnpm oxlint", parallel: true },
+  { name: "Tests", command: "pnpm test" }, // then this one
+  { name: "Build", command: "pnpm build" }, // then this one
+];
+```
 
 - In your terminal the running checks are listed at the bottom (`▶ Tests...`). Each check's output is printed in one piece above them when it finishes.
 - Fixers edit files, so they run after the checks running at the same time have finished.
-- `parallel: false` on a check makes it run alone: after the checks before it, and before the ones after it. Use it for checks that write files others read, like a build or code generation.
+- Checks keep their order, so only neighbors with `parallel: true` run together.
+- With parallel on for the whole config, `parallel: false` on a check makes it run alone: after the checks before it, and before the ones after it. Use it for checks that write files others read, like a build or code generation.
 
 ### Where a check runs
 
@@ -182,19 +192,19 @@ Real `greenly.config.ts` files that mix the usual checks with project-specific o
 
 ## Config reference
 
-| Field                     | Type                                                                  | Description                                                                   |
-| ------------------------- | --------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
-| `name`                    | `string?`                                                             | Project name shown in the banner.                                             |
-| `parallel`                | `boolean \| number?`                                                  | Run checks at the same time (up to 4, or the given number). Off by default.   |
-| `checks`                  | `Check[]`                                                             | Ordered list of checks.                                                       |
-| `checks[].name`           | `string`                                                              | Label shown while running and in the summary. Must be unique.                 |
-| `checks[].command`        | `string \| (ctx) => void \| Promise<void>`                            | Shell command (e.g. `"pnpm tsc --noEmit"`), or a function run in-process.     |
-| `checks[].onFail`         | `string \| (ctx) => void \| Promise<void>`                            | Fixer run (after a Yes/No prompt) when the check fails.                       |
-| `checks[].optional`       | `boolean?`                                                            | When `true`, a failure warns instead of failing the run.                      |
-| `checks[].ignoreWarnings` | `boolean?`                                                            | When `true`, warnings in a passing command's output are not reported.         |
-| `checks[].timeout`        | `number?`                                                             | Milliseconds after which the check is stopped and fails. No limit by default. |
-| `checks[].when`           | `"local" \| "ci" \| "agent"`, an array of them, or `(env) => boolean` | Where the check runs. Everywhere by default.                                  |
-| `checks[].parallel`       | `boolean?`                                                            | `false`: never run this check at the same time as another one.                |
+| Field                     | Type                                                                  | Description                                                                      |
+| ------------------------- | --------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `name`                    | `string?`                                                             | Project name shown in the banner.                                                |
+| `parallel`                | `boolean \| number?`                                                  | Run checks at the same time (up to 4, or the given number). Off by default.      |
+| `checks`                  | `Check[]`                                                             | Ordered list of checks.                                                          |
+| `checks[].name`           | `string`                                                              | Label shown while running and in the summary. Must be unique.                    |
+| `checks[].command`        | `string \| (ctx) => void \| Promise<void>`                            | Shell command (e.g. `"pnpm tsc --noEmit"`), or a function run in-process.        |
+| `checks[].onFail`         | `string \| (ctx) => void \| Promise<void>`                            | Fixer run (after a Yes/No prompt) when the check fails.                          |
+| `checks[].optional`       | `boolean?`                                                            | When `true`, a failure warns instead of failing the run.                         |
+| `checks[].ignoreWarnings` | `boolean?`                                                            | When `true`, warnings in a passing command's output are not reported.            |
+| `checks[].timeout`        | `number?`                                                             | Milliseconds after which the check is stopped and fails. No limit by default.    |
+| `checks[].when`           | `"local" \| "ci" \| "agent"`, an array of them, or `(env) => boolean` | Where the check runs. Everywhere by default.                                     |
+| `checks[].parallel`       | `boolean?`                                                            | `true`: run together with neighbors that have it too. `false`: always run alone. |
 
 A wrong value or two checks with the same name stop greenly with an error. Unknown fields (`onfail`) are ignored with a warning.
 
@@ -266,7 +276,7 @@ For autocomplete in `greenly.config.json`, start it with `"$schema": "./node_mod
 | `-y`, `--yes`, `--fix` | Auto-run every `onFail` fixer without prompting (great for CI / agents).                                                                                                     |
 | `--no-fix`             | Run all checks, never prompt or fix, just report.                                                                                                                            |
 | `--strict`             | Warned checks (warnings, failed optional checks) also exit `1`.                                                                                                              |
-| `--parallel`           | Run checks at the same time, up to 4 or `--parallel=<n>`. `--no-parallel` overrides the config.                                                                              |
+| `--parallel`           | Run checks at the same time, up to 4 or `--parallel=<n>`. `--no-parallel` runs one at a time, whatever the config says.                                                      |
 | `--failed`             | Run only the checks that failed, warned or did not run in the last run, and checks added since.                                                                              |
 | `--bail`               | Stop at the first failed check. The rest are reported as not run.                                                                                                            |
 | `--list`               | List the checks with their commands and fixers, without running them. Works with `--json`.                                                                                   |
