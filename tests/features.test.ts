@@ -78,7 +78,8 @@ describe("fixers", { timeout: 20_000 }, () => {
     const { results } = await runFix(() => {
       process.stderr.write("from the fixer\n");
       writeFileSync(join(root, "a.txt"), "good");
-      for (let i = 0; i < 30_000; i++) console.log("reformatted some file with a long enough name");
+      // Not console.log: Vitest replaces it and would print every line.
+      for (let i = 0; i < 30_000; i++) process.stdout.write("reformatted some file with a long enough name\n");
     });
     expect(results[0].status).toBe("fixed");
     const shell = await runFix(
