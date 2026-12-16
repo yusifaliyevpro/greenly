@@ -1,12 +1,15 @@
 import { exec } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { cancel, confirm, intro, isCancel, log, multiselect, outro, select, spinner, text } from "@clack/prompts";
 import type { CANCEL_SYMBOL } from "@clack/prompts";
+import { AGENTS_FILE, SECTION_START, withAgentsSection, withStopHook } from "./agent-setup";
+import type { InitArgs } from "./args";
 import { colors } from "./colors";
 import { CONFIG_EXTENSIONS } from "./constants";
 import type { ConfigExt } from "./constants";
+import { withSuggestion } from "./suggest";
 import { detectLockfiles, detectPackageManager, installCommand } from "./utils";
 import type { PackageManager } from "./utils";
 import { fetchLatestVersion, isNewer } from "./version";
@@ -27,17 +30,42 @@ type PmContext = {
   bin: string;
 };
 
-/** Context passed to a preset when building its check command. */
-type BuildContext = PmContext & {
-  /** Installed dependency names, so a preset can tweak its command (e.g. tsc for Next.js). */
+/** package.json scripts: name to command. */
+export type Scripts = ReadonlyMap<string, string>;
+
+/** What presets look at to decide whether they fit a project. */
+export type ProjectInfo = {
+  /** Installed dependency names (dependencies + devDependencies). */
   deps: ReadonlySet<string>;
-  /** Script names present in package.json, preferred over raw tool commands. */
-  scripts: ReadonlySet<string>;
+  scripts: Scripts;
+  /** Paths of Cargo.toml files, relative to the project ("Cargo.toml", "src-tauri/Cargo.toml"). */
+  cargo: readonly string[];
 };
 
+/** Context passed to a preset when building its check command. */
+type BuildContext = PmContext & ProjectInfo;
+
+/** Tools that do the same job, so a script named "lint" may run any of them. */
+const RIVALS = ["oxlint", "eslint", "biome", "stylelint", "oxfmt", "prettier", "vitest", "jest", "playwright"];
+
+const mentions = (command: string, tool: string) => new RegExp(`(^|[^\\w@/-])${tool}(?![\\w-])`).test(command);
+
+/** Whether a script can stand in for `tool`: it ends on its own, and doesn't run only other tools. */
+export function scriptFits(command: string, tool: string): boolean {
+  if (/no test specified/.test(command) || /--watch(?!=false|All=false)/.test(command)) return false;
+  // Bare `vitest` starts watch mode in a terminal.
+  if (tool === "vitest" && /(^|[^\w-])vitest(?!\s+(run|--run|related|list|bench))/.test(command)) {
+    return /--run\b|--watch=false/.test(command);
+  }
+  return mentions(command, tool) || !RIVALS.some((rival) => mentions(command, rival));
+}
+
 /** If package.json already defines a matching script, run that (via the run prefix). */
-function scriptCommand(ctx: BuildContext, candidates: readonly string[]): string | null {
-  const found = candidates.find((s) => ctx.scripts.has(s));
+function scriptCommand(ctx: BuildContext, candidates: readonly string[], tool: string): string | null {
+  const found = candidates.find((name) => {
+    const command = ctx.scripts.get(name);
+    return command !== undefined && scriptFits(command, tool);
+  });
   return found ? `${ctx.run} ${found}` : null;
 }
 
@@ -51,23 +79,20 @@ export type GeneratedCheck = {
  * A selectable check preset and how to build its command for a package manager.
  *
  * To add a new built-in check (e.g. expo-doctor, a custom doctor script), append
- * an entry here. Set `detect` to the dependency (or dependencies) that gate it:
- * the preset is only offered when `detect` returns true for the installed deps.
- * Presets with no `detect` are always offered (e.g. Build, which is generic).
+ * an entry here. `detect` gates it on the project (usually on one dependency, via
+ * `dep()`), so competing tools are offered only when they are really installed.
  */
 export type CheckPreset = {
   value: string;
   label: string;
-  /**
-   * Whether to offer this preset, given the set of installed dependency names
-   * (dependencies + devDependencies). Omit to always offer it.
-   */
-  detect?: (deps: ReadonlySet<string>) => boolean;
+  /** Name for the merged check when two tools turn out to share one script. */
+  group?: "Lint" | "Format" | "Tests";
+  detect: (project: ProjectInfo) => boolean;
   build: (ctx: BuildContext) => GeneratedCheck;
 };
 
 /** A preset gated on a single dependency being present in package.json. */
-const dep = (name: string) => (deps: ReadonlySet<string>) => deps.has(name);
+const dep = (name: string) => (project: ProjectInfo) => project.deps.has(name);
 
 export const CHECK_PRESETS: readonly CheckPreset[] = [
   {
@@ -78,65 +103,121 @@ export const CHECK_PRESETS: readonly CheckPreset[] = [
     build: (c) => ({
       name: "TypeScript",
       command:
-        scriptCommand(c, ["typecheck", "type-check"]) ??
-        `${c.bin} tsc --noEmit${dep("next")(c.deps) ? " --incremental false" : ""}`,
+        scriptCommand(c, ["typecheck", "type-check"], "tsc") ??
+        `${c.bin} tsc --noEmit${c.deps.has("next") ? " --incremental false" : ""}`,
     }),
   },
   // Formatters come before linters so a fix reformats before linting runs.
   {
     value: "oxfmt",
     label: "Oxfmt",
+    group: "Format",
     detect: dep("oxfmt"),
     build: (c) => ({
       name: "Oxfmt",
-      command: scriptCommand(c, ["fmt:check", "format:check"]) ?? `${c.bin} oxfmt --check`,
-      onFail: scriptCommand(c, ["fmt", "format"]) ?? `${c.bin} oxfmt`,
+      command: scriptCommand(c, ["fmt:check", "format:check"], "oxfmt") ?? `${c.bin} oxfmt --check`,
+      onFail: scriptCommand(c, ["fmt", "format"], "oxfmt") ?? `${c.bin} oxfmt`,
     }),
   },
   {
     value: "prettier",
     label: "Prettier",
+    group: "Format",
     detect: dep("prettier"),
     build: (c) => ({
       name: "Prettier",
-      command: scriptCommand(c, ["fmt:check", "format:check"]) ?? `${c.bin} prettier --check .`,
-      onFail: scriptCommand(c, ["fmt", "format"]) ?? `${c.bin} prettier --write .`,
+      command: scriptCommand(c, ["fmt:check", "format:check"], "prettier") ?? `${c.bin} prettier --check .`,
+      onFail: scriptCommand(c, ["fmt", "format"], "prettier") ?? `${c.bin} prettier --write .`,
     }),
+  },
+  {
+    value: "biome",
+    label: "Biome",
+    detect: dep("@biomejs/biome"),
+    build: (c) => ({ name: "Biome", command: `${c.bin} biome check`, onFail: `${c.bin} biome check --write` }),
   },
   {
     value: "oxlint",
     label: "Oxlint",
+    group: "Lint",
     detect: dep("oxlint"),
     build: (c) => ({
       name: "Oxlint",
-      command: scriptCommand(c, ["lint"]) ?? `${c.bin} oxlint`,
+      command: scriptCommand(c, ["lint"], "oxlint") ?? `${c.bin} oxlint`,
     }),
   },
   {
     value: "eslint",
     label: "ESLint",
+    group: "Lint",
     detect: dep("eslint"),
     build: (c) => ({
       name: "ESLint",
-      command: scriptCommand(c, ["lint"]) ?? `${c.bin} eslint .`,
+      command: scriptCommand(c, ["lint"], "eslint") ?? `${c.bin} eslint .`,
     }),
+  },
+  {
+    value: "stylelint",
+    label: "Stylelint",
+    detect: dep("stylelint"),
+    build: (c) => {
+      const command = `${c.bin} stylelint "**/*.{css,scss}" --allow-empty-input`;
+      return { name: "Stylelint", command, onFail: `${command} --fix` };
+    },
+  },
+  {
+    value: "knip",
+    label: "Knip (unused files and dependencies)",
+    detect: dep("knip"),
+    build: (c) => ({ name: "Knip", command: `${c.bin} knip` }),
+  },
+  {
+    value: "clippy",
+    label: "Clippy (Rust)",
+    detect: (project) => project.cargo.length > 0,
+    build: (c) => {
+      const manifest = c.cargo[0] ?? "Cargo.toml";
+      const at = manifest === "Cargo.toml" ? "" : ` --manifest-path ${manifest}`;
+      return { name: "Clippy", command: `cargo clippy${at} --all-targets` };
+    },
   },
   {
     value: "vitest",
     label: "Tests (Vitest)",
+    group: "Tests",
     detect: dep("vitest"),
-    build: (c) => ({ name: "Tests", command: scriptCommand(c, ["test"]) ?? `${c.bin} vitest run` }),
+    build: (c) => ({ name: "Tests", command: scriptCommand(c, ["test"], "vitest") ?? `${c.bin} vitest run` }),
+  },
+  {
+    value: "jest",
+    label: "Tests (Jest)",
+    group: "Tests",
+    detect: dep("jest"),
+    build: (c) => ({ name: "Jest", command: scriptCommand(c, ["test"], "jest") ?? `${c.bin} jest` }),
+  },
+  {
+    value: "playwright",
+    label: "End-to-end tests (Playwright)",
+    detect: dep("@playwright/test"),
+    build: (c) => ({
+      name: "Playwright",
+      command: scriptCommand(c, ["test:e2e", "e2e"], "playwright") ?? `${c.bin} playwright test`,
+    }),
   },
   {
     value: "expo-doctor",
     label: "Expo Doctor",
     detect: dep("expo"),
-    build: (c) => ({ name: "Expo Doctor", command: scriptCommand(c, ["doctor"]) ?? `${c.exec} expo-doctor` }),
+    build: (c) => ({
+      name: "Expo Doctor",
+      command: scriptCommand(c, ["doctor"], "expo-doctor") ?? `${c.exec} expo-doctor`,
+    }),
   },
   {
     value: "build",
     label: "Build",
-    build: (c) => ({ name: "Build", command: scriptCommand(c, ["build"]) ?? `${c.run} build` }),
+    detect: (project) => project.scripts.has("build"),
+    build: (c) => ({ name: "Build", command: `${c.run} build` }),
   },
   {
     value: "react-doctor",
@@ -144,7 +225,7 @@ export const CHECK_PRESETS: readonly CheckPreset[] = [
     detect: dep("react"),
     build: (c) => ({
       name: "React Doctor",
-      command: `${dep("react-doctor")(c.deps) ? c.bin : c.exec} react-doctor --verbose`,
+      command: `${c.deps.has("react-doctor") ? c.bin : c.exec} react-doctor --verbose`,
     }),
   },
 ];
@@ -163,24 +244,37 @@ export function pmContext(pm: PackageManager): PmContext {
   }
 }
 
-/** Build check objects for the selected preset ids, in catalog order. */
+/** Build check objects for the selected preset ids, in catalog order. Presets that share one script become one check. */
 export function buildChecks(
   selected: readonly string[],
   pm: PackageManager,
-  opts: { deps?: ReadonlySet<string>; scripts?: ReadonlySet<string> } = {},
+  project: Partial<ProjectInfo> = {},
 ): GeneratedCheck[] {
-  const ctx: BuildContext = {
-    ...pmContext(pm),
-    deps: opts.deps ?? new Set(),
-    scripts: opts.scripts ?? new Set(),
-  };
-  return CHECK_PRESETS.filter((p) => selected.includes(p.value)).map((p) => p.build(ctx));
+  const ctx: BuildContext = { ...pmContext(pm), ...projectInfo(project) };
+  const checks: GeneratedCheck[] = [];
+  for (const preset of CHECK_PRESETS.filter((p) => selected.includes(p.value))) {
+    const check = preset.build(ctx);
+    const same = checks.find((c) => c.command === check.command);
+    if (!same) checks.push(check);
+    else if (preset.group) same.name = preset.group;
+  }
+  return checks;
 }
 
-/** Script names declared in package.json. */
-export function packageScripts(pkg: Record<string, unknown> | null): Set<string> {
-  const scripts = pkg?.scripts;
-  return isRecord(scripts) ? new Set(Object.keys(scripts)) : new Set();
+/** Fill in what isn't known about a project. */
+function projectInfo(project: Partial<ProjectInfo>): ProjectInfo {
+  return { deps: project.deps ?? new Set(), scripts: project.scripts ?? new Map(), cargo: project.cargo ?? [] };
+}
+
+/** Scripts declared in package.json. */
+export function packageScripts(pkg: Record<string, unknown> | null): Map<string, string> {
+  const scripts = new Map<string, string>();
+  if (isRecord(pkg?.scripts)) {
+    for (const [name, command] of Object.entries(pkg.scripts)) {
+      if (typeof command === "string") scripts.set(name, command);
+    }
+  }
+  return scripts;
 }
 
 /** The dependency record for a package.json field, or null if absent / not an object. */
@@ -241,14 +335,10 @@ export function shouldOfferInstall(opts: {
   return true;
 }
 
-/**
- * Presets to offer given the installed dependencies. Each preset is gated
- * independently on its own `detect` predicate (typically the presence of a
- * single dependency in package.json). Presets without a `detect` are always
- * offered (e.g. Build).
- */
-export function availablePresets(installed: ReadonlySet<string>): CheckPreset[] {
-  return CHECK_PRESETS.filter((p) => !p.detect || p.detect(installed));
+/** Presets that fit a project. Each is gated independently by its own `detect`. */
+export function availablePresets(project: Partial<ProjectInfo>): CheckPreset[] {
+  const info = projectInfo(project);
+  return CHECK_PRESETS.filter((p) => p.detect(info));
 }
 
 /** The config file name for an extension. */
@@ -279,7 +369,7 @@ export function renderConfig(opts: {
   const { name, checks, ext, isModule } = opts;
 
   if (ext === "json") {
-    return `${JSON.stringify({ name, checks }, null, 2)}\n`;
+    return `${JSON.stringify({ $schema: "./node_modules/greenly/schema.json", name, checks }, null, 2)}\n`;
   }
 
   const body = checks.map((c) => `    ${renderCheck(c)},`).join("\n");
@@ -297,122 +387,246 @@ export function withCheckScript(pkg: Record<string, unknown>, scriptName: string
   return { ...pkg, scripts: { ...scripts, [scriptName]: "greenly" } };
 }
 
-// ── Interactive orchestration ─────────────────────────────────────
+/** `source` (a package.json) re-written as `pkg`, keeping its indentation, line endings and final newline. */
+export function formatLike(source: string, pkg: Record<string, unknown>): string {
+  const indent = /^\s*\{\r?\n([ \t]+)/.exec(source)?.[1] ?? "  ";
+  const body = JSON.stringify(pkg, null, indent) + (source === "" || /\n\s*$/.test(source) ? "\n" : "");
+  return source.includes("\r\n") ? body.replaceAll("\n", "\r\n") : body;
+}
 
-function readPackageJson(path: string): Record<string, unknown> | null {
+// ── Orchestration ─────────────────────────────────────────────────
+
+type PackageFile = { source: string; pkg: Record<string, unknown> };
+
+function readPackageJson(path: string): PackageFile | null {
   if (!existsSync(path)) return null;
   try {
-    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
-    if (isRecord(parsed)) return parsed;
+    const source = readFileSync(path, "utf8").replace(/^\uFEFF/, "");
+    const parsed: unknown = JSON.parse(source);
+    if (isRecord(parsed)) return { source, pkg: parsed };
   } catch {
     // fall through
   }
   return null;
 }
 
-/** Exit with code 1 if the user cancelled a prompt, so scripts can tell it from success. */
+/** Stops `init` with exit code 1, after the reason was shown. */
+class InitStopped extends Error {}
+
+/** Stop if the user cancelled a prompt, so scripts can tell it from success. */
 function ensure<T>(value: T | typeof CANCEL_SYMBOL): T {
   if (isCancel(value)) {
     cancel("init cancelled.");
-    process.exit(1);
+    throw new InitStopped();
   }
   return value;
 }
 
-/** Interactive `greenly init`: scaffold a config, wire the script, install greenly. */
-export async function runInit(cwd: string = process.cwd()): Promise<void> {
+function stop(message: string): never {
+  cancel(message);
+  throw new InitStopped();
+}
+
+/** Config files already in `cwd`, whatever their extension. */
+function existingConfigs(cwd: string): string[] {
+  return CONFIG_EXTENSIONS.map(configFileName).filter((file) => existsSync(join(cwd, file)));
+}
+
+/** Add the greenly section to AGENTS.md. */
+function addAgentsSection(cwd: string, pm: PackageManager, scripts: Scripts): void {
+  const path = join(cwd, AGENTS_FILE);
+  const script = [...scripts].find(([, command]) => command === "greenly")?.[0];
+  const { run, bin } = pmContext(pm);
+  // npm forwards flags and names to a script only after `--`.
+  const command = script ? `${run} ${script}${pm === "npm" ? " --" : ""}` : `${bin} greenly`;
+  const existing = existsSync(path) ? readFileSync(path, "utf8") : "";
+  writeFileSync(path, withAgentsSection(existing, command));
+  log.success(`${existing.includes(SECTION_START) ? "Updated" : "Added"} the greenly section in ${AGENTS_FILE}`);
+  if (existsSync(join(cwd, "CLAUDE.md"))) {
+    log.info(`Claude Code reads CLAUDE.md instead of ${AGENTS_FILE} here. Add a line "@${AGENTS_FILE}" to it.`);
+  }
+}
+
+/** Add the Stop hook to .claude/settings.json. */
+function addStopHook(cwd: string): void {
+  const path = join(cwd, ".claude", "settings.json");
+  const source = existsSync(path) ? readFileSync(path, "utf8").replace(/^\uFEFF/, "") : "";
+  let settings: unknown = {};
+  try {
+    if (source.trim()) settings = JSON.parse(source);
+  } catch {
+    settings = undefined;
+  }
+  const updated = isRecord(settings) ? withStopHook(settings) : undefined;
+  if (!updated) stop(".claude/settings.json could not be read as JSON with a list of Stop hooks. It was not changed.");
+  if (updated === settings) {
+    log.info("The Stop hook is already in .claude/settings.json.");
+    return;
+  }
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, formatLike(source, updated));
+  log.success("Added the Stop hook to .claude/settings.json");
+}
+
+/** `greenly init`: scaffold a config, wire the script, install greenly. Returns the exit code. */
+export async function runInit(args: InitArgs, cwd: string = process.cwd()): Promise<number> {
+  try {
+    await init(args, cwd);
+    return 0;
+  } catch (error) {
+    if (error instanceof InitStopped) return 1;
+    throw error;
+  }
+}
+
+async function init(args: InitArgs, cwd: string): Promise<void> {
+  const ask = !args.yes;
+  const configs = existingConfigs(cwd);
+  const pkgPath = join(cwd, "package.json");
+  const pkgFile = readPackageJson(pkgPath);
+  const pkg = pkgFile?.pkg ?? null;
+  // `npx greenly init` in a pnpm project must still write pnpm commands, so the lockfile wins here.
+  const lockfiles = detectLockfiles(cwd);
+  const pm = detectPackageManager(lockfiles.length > 0 ? undefined : process.env.npm_config_user_agent, lockfiles);
+
   intro(colors.inverse(" greenly ") + colors.dim(" init "));
 
-  const pkgPath = join(cwd, "package.json");
-  const pkg = readPackageJson(pkgPath);
-  const defaultName = typeof pkg?.name === "string" ? pkg.name : basename(cwd);
-  const pm = detectPackageManager(process.env.npm_config_user_agent, detectLockfiles(cwd));
+  if ((args.agents || args.stopHook) && configs.length > 0 && !args.force) {
+    if (args.agents) addAgentsSection(cwd, pm, packageScripts(pkg));
+    if (args.stopHook) addStopHook(cwd);
+    outro(`Kept the existing ${configs[0]}.`);
+    return;
+  }
+  if (ask && !(process.stdin.isTTY && process.stdout.isTTY)) {
+    stop('greenly init asks questions and needs a terminal. Use "greenly init --yes" here (see --help).');
+  }
+
+  const project: ProjectInfo = {
+    deps: installedDependencies(pkg),
+    scripts: packageScripts(pkg),
+    cargo: ["Cargo.toml", "src-tauri/Cargo.toml"].filter((file) => existsSync(join(cwd, file))),
+  };
+  const presets = availablePresets(project);
+  const ids = CHECK_PRESETS.map((p) => p.value);
+  for (const id of args.checks ?? []) {
+    if (!ids.includes(id)) stop(`Unknown check: ${withSuggestion(id, ids)}. Available: ${ids.join(", ")}`);
+  }
+  if (!args.checks?.length && presets.length === 0) {
+    stop("Found no known tool in this project. Write greenly.config.ts by hand, see https://npmjs.com/package/greenly");
+  }
+  const givenExt = CONFIG_EXTENSIONS.find((e) => e === args.ext);
+  if (args.ext !== undefined && !givenExt) {
+    stop(`Unknown config format: ${args.ext}. Available: ${CONFIG_EXTENSIONS.join(", ")}`);
+  }
+  if (!ask && configs.length > 0 && !args.force) {
+    stop(`${configs.join(", ")} already exists. Use --force to replace it.`);
+  }
+
   // Kick off the npm latest-version lookup now so it overlaps with the prompts.
-  const latestPromise = fetchLatestVersion("greenly");
+  const latestPromise = args.install === undefined ? fetchLatestVersion("greenly") : Promise.resolve(null);
+  const defaultName = typeof pkg?.name === "string" && pkg.name ? pkg.name : basename(cwd);
 
-  const name = ensure(
-    await text({
-      message: "Project name (shown in the banner)",
-      initialValue: defaultName,
-      validate: (value) => (value?.trim() ? undefined : "Please enter a project name"),
-    }),
-  );
+  let name = args.name ?? defaultName;
+  if (ask && args.name === undefined) {
+    name = ensure(
+      await text({
+        message: "Project name (shown in the banner)",
+        initialValue: defaultName,
+        validate: (value) => (value?.trim() ? undefined : "Please enter a project name"),
+      }),
+    );
+  }
 
-  const ext = ensure(
-    await select<ConfigExt>({
-      message: "Config file format",
-      options: CONFIG_EXTENSIONS.map((e) => ({ value: e, label: configFileName(e) })),
-      initialValue: "ts",
-    }),
-  );
+  let ext: ConfigExt = givenExt ?? "ts";
+  if (ask && !givenExt) {
+    ext = ensure(
+      await select<ConfigExt>({
+        message: "Config file format",
+        options: CONFIG_EXTENSIONS.map((e) => ({ value: e, label: configFileName(e) })),
+        initialValue: "ts",
+      }),
+    );
+  }
 
-  const scriptName = ensure(
-    await text({
-      message: "Script name to add to package.json",
-      initialValue: "check",
-      validate: (value) => (value?.trim() ? undefined : "Please enter a script name"),
-    }),
-  );
+  let scriptName = args.script ?? "check";
+  if (ask && args.script === undefined) {
+    scriptName = ensure(
+      await text({
+        message: "Script name to add to package.json",
+        initialValue: "check",
+        validate: (value) => (value?.trim() ? undefined : "Please enter a script name"),
+      }),
+    );
+  }
 
-  const installed = installedDependencies(pkg);
-  const presets = availablePresets(installed);
-  const selected = ensure(
-    await multiselect({
-      message: "Select the checks to include",
-      options: presets.map((p) => ({ value: p.value, label: p.label })),
-      required: true,
-    }),
-  );
+  let selected = args.checks?.length ? args.checks : presets.map((p) => p.value);
+  if (ask && !args.checks?.length) {
+    selected = ensure(
+      await multiselect({
+        message: "Select the checks to include",
+        options: presets.map((p) => ({ value: p.value, label: p.label })),
+        required: true,
+      }),
+    );
+  }
+
+  let withAgents = args.agents;
+  if (ask && !args.agents) {
+    withAgents = ensure(
+      await confirm({ message: `Add a short greenly section for AI agents to ${AGENTS_FILE}?`, initialValue: true }),
+    );
+  }
 
   // Offer to install unless greenly is already a devDependency at the latest version.
   const declaredVersion = declaredGreenlyVersion(pkg);
+  const location = greenlyLocation(pkg);
   const latestVersion = await latestPromise;
-  const alreadyLatest = !shouldOfferInstall({
-    location: greenlyLocation(pkg),
-    declaredVersion,
-    latestVersion,
-  });
-  const doInstall = alreadyLatest
-    ? false
-    : ensure(await confirm({ message: `Install greenly now with ${pm}?`, initialValue: true }));
+  const alreadyLatest = args.install === undefined && !shouldOfferInstall({ location, declaredVersion, latestVersion });
+  let doInstall = args.install ?? !alreadyLatest;
+  if (ask && args.install === undefined && !alreadyLatest) {
+    doInstall = ensure(await confirm({ message: `Install greenly now with ${pm}?`, initialValue: true }));
+  }
 
   // Write the config file.
   const fileName = configFileName(ext);
   const filePath = join(cwd, fileName);
-  if (existsSync(filePath)) {
+  if (ask && existsSync(filePath) && !args.force) {
     const overwrite = ensure(
       await confirm({ message: `${fileName} already exists. Overwrite it?`, initialValue: false }),
     );
-    if (!overwrite) {
-      cancel("Kept the existing config. Nothing changed.");
-      process.exit(1);
-    }
+    if (!overwrite) stop("Kept the existing config. Nothing changed.");
   }
-  const checks = buildChecks(selected, pm, { deps: installed, scripts: packageScripts(pkg) });
-  const content = renderConfig({ name, checks, ext, isModule: pkg?.type === "module" });
-  writeFileSync(filePath, content);
-  log.success(`Created ${colors.bold(fileName)}`);
+  const checks = buildChecks(selected, pm, project);
+  writeFileSync(filePath, renderConfig({ name, checks, ext, isModule: pkg?.type === "module" }));
+  log.success(`Created ${colors.bold(fileName)} with ${checks.map((c) => c.name).join(", ")}`);
+  const others = configs.filter((file) => file !== fileName);
+  if (others.length > 0) log.warn(`${others.join(", ")} is also here. Delete the one you don't need.`);
 
   // Wire the package.json script.
-  if (pkg) {
-    const scripts = isRecord(pkg.scripts) ? pkg.scripts : {};
-    const current = scripts[scriptName];
+  if (pkgFile) {
+    const current = project.scripts.get(scriptName);
     let write = true;
-    if (typeof current === "string" && current !== "greenly") {
-      write = ensure(
-        await confirm({
-          message: `Script "${scriptName}" already runs "${current}". Overwrite with "greenly"?`,
-          initialValue: false,
-        }),
-      );
+    if (current !== undefined && current !== "greenly" && !args.force) {
+      write = ask
+        ? ensure(
+            await confirm({
+              message: `Script "${scriptName}" already runs "${current}". Overwrite with "greenly"?`,
+              initialValue: false,
+            }),
+          )
+        : false;
+      if (!write) log.warn(`Kept the existing "${scriptName}" script (${current}).`);
     }
-    if (write) {
-      writeFileSync(pkgPath, `${JSON.stringify(withCheckScript(pkg, scriptName), null, 2)}\n`);
+    if (write && current !== "greenly") {
+      writeFileSync(pkgPath, formatLike(pkgFile.source, withCheckScript(pkgFile.pkg, scriptName)));
       log.success(`Added ${colors.bold(`"${scriptName}": "greenly"`)} to package.json`);
     }
   } else {
     log.warn("No package.json found, skipped adding the script.");
   }
+
+  if (withAgents) addAgentsSection(cwd, pm, packageScripts(readPackageJson(pkgPath)?.pkg ?? null));
+  if (args.stopHook) addStopHook(cwd);
 
   // Install greenly.
   if (doInstall) {

@@ -7,6 +7,9 @@ const WARNING_PATTERNS = [
   /:\d+:\d+: warning\b/, // "a.js:2:7: warning eslint(...)"
   /\[Warning\//, // "[Warning/eslint(no-debugger)]"
   /^::warning\b/m, // GitHub annotations
+  /^\s*found [1-9]\d* warnings?\.?\s*$/im, // Biome: "Found 2 warnings."
+  /^warning: .*\bgenerated [1-9]\d* warnings?\b/m, // Clippy / cargo: "warning: `app` (bin) generated 2 warnings"
+  /^[A-Z][^:\n]*: (?:\d+ errors?, )?[1-9]\d* warnings?\s*$/m, // React Doctor: "Performance: 3 warnings"
 ];
 
 /** Whether a command's output reports warnings, even though it exited 0. */

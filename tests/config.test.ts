@@ -2,7 +2,17 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ConfigInvalidError, ConfigNotFoundError, findConfigFile, loadGreenlyConfig } from "../src/lib/config";
+import schema from "../schema.json" with { type: "json" };
+import {
+  CHECK_FIELDS,
+  CONFIG_FIELDS,
+  ConfigInvalidError,
+  ConfigLoadError,
+  ConfigNotFoundError,
+  findConfigFile,
+  loadGreenlyConfig,
+  validateConfig,
+} from "../src/lib/config";
 import { CONFIG_EXTENSIONS } from "../src/lib/constants";
 
 let dir: string;
@@ -110,5 +120,57 @@ describe("loadGreenlyConfig", () => {
   it("throws ConfigInvalidError when a check is malformed", async () => {
     await writeFile(join(dir, "greenly.config.ts"), `export default { checks: [{ name: "x" }] };`);
     await expect(loadGreenlyConfig(dir)).rejects.toBeInstanceOf(ConfigInvalidError);
+  });
+
+  it("turns a config that can't run into one short error", async () => {
+    await writeFile(join(dir, "greenly.config.mjs"), `import "missing-package"; export default {};`);
+    const error: unknown = await loadGreenlyConfig(dir).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ConfigLoadError);
+    expect(String(error)).toContain("missing-package");
+    expect(String(error)).not.toContain("Require stack");
+  });
+});
+
+describe("validateConfig", () => {
+  const check = { name: "A", command: "x" };
+
+  it("rejects two checks with the same CLI name", () => {
+    expect(() =>
+      validateConfig({
+        checks: [
+          { name: "Type Check", command: "x" },
+          { name: "type check", command: "y" },
+        ],
+      }),
+    ).toThrow(/"Type Check" and "type check" have the same CLI name "type-check"/);
+  });
+
+  it.each([
+    ["onFail", 42],
+    ["optional", "yes"],
+    ["timeout", 0],
+    ["when", "prod"],
+    ["when", []],
+    ["parallel", 2],
+    ["name", "  "],
+  ])("rejects a wrong %s", (field, value) => {
+    expect(() => validateConfig({ checks: [{ ...check, [field]: value }] })).toThrow(`checks[0].${field} must be`);
+  });
+
+  it("accepts every field", () => {
+    const full = { ...check, onFail: "y", optional: true, timeout: 5, when: ["ci" as const], parallel: false };
+    expect(validateConfig({ name: "X", parallel: 3, checks: [full] })).toEqual([]);
+  });
+
+  it("reports unknown fields with the likely intended one", () => {
+    const typo = { ...check, onfail: "y" };
+    expect(validateConfig({ checks: [typo] })).toEqual(["checks[0].onfail (did you mean onFail?)"]);
+  });
+});
+
+describe("schema.json", () => {
+  it("has the same fields as the validation", () => {
+    expect(Object.keys(schema.definitions.check.properties).toSorted()).toEqual(Object.keys(CHECK_FIELDS).toSorted());
+    expect(Object.keys(schema.properties).toSorted()).toEqual([...Object.keys(CONFIG_FIELDS), "checks"].toSorted());
   });
 });

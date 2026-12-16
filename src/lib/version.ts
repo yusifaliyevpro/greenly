@@ -8,13 +8,35 @@
 const parse = (v: string) => {
   // Strip a leading range operator (^, ~, >=, etc.) or `v` so a package.json
   // range like "^1.2.0" compares by its version core.
-  const [core = "", pre = ""] = v
+  const clean = v
     .trim()
     .replace(/^[v^~>=< ]+/, "")
-    .split("-", 2);
+    .replace(/\+.*$/, "");
+  const dash = clean.indexOf("-");
+  const core = dash === -1 ? clean : clean.slice(0, dash);
+  const pre = dash === -1 ? "" : clean.slice(dash + 1);
   const nums = core.split(".").map((n) => Number.parseInt(n, 10) || 0);
   return { nums, pre };
 };
+
+/** Compare pre-release parts by semver rules: numbers by value, and below text ("rc.10" > "rc.9"). */
+function comparePre(a: string, b: string): number {
+  const left = a.split(".");
+  const right = b.split(".");
+  for (let i = 0; i < Math.max(left.length, right.length); i++) {
+    const x = left[i];
+    const y = right[i];
+    if (x === y) continue;
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    const xNumber = /^\d+$/.test(x);
+    const yNumber = /^\d+$/.test(y);
+    if (xNumber && yNumber) return Number(x) > Number(y) ? 1 : -1;
+    if (xNumber !== yNumber) return xNumber ? -1 : 1;
+    return x > y ? 1 : -1;
+  }
+  return 0;
+}
 
 /**
  * Compare two dotted version strings. Returns 1 if `a > b`, -1 if `a < b`, 0 if
@@ -32,7 +54,7 @@ export function compareVersions(a: string, b: string): number {
   if (pa.pre === pb.pre) return 0;
   if (pa.pre === "") return 1; // 1.2.0 > 1.2.0-rc.1
   if (pb.pre === "") return -1;
-  return pa.pre > pb.pre ? 1 : -1;
+  return comparePre(pa.pre, pb.pre);
 }
 
 /** Whether `latest` is strictly newer than `current`. */

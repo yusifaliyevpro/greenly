@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 export type PackageManager = "pnpm" | "npm" | "yarn" | "bun";
 
@@ -17,11 +17,20 @@ export function installCommand(pm: PackageManager): string {
   }
 }
 
-/** Lockfiles present in a directory, in package-manager precedence order. */
+const LOCKFILES = ["pnpm-lock.yaml", "yarn.lock", "package-lock.json", "bun.lockb", "bun.lock"];
+
+/**
+ * Lockfiles of the project `cwd` is in, in package-manager precedence order:
+ * those of the nearest folder that has any, up to the repository root (monorepos).
+ */
 export function detectLockfiles(cwd: string): string[] {
-  return ["pnpm-lock.yaml", "yarn.lock", "package-lock.json", "bun.lockb", "bun.lock"].filter((f) =>
-    existsSync(join(cwd, f)),
-  );
+  let dir = resolve(cwd);
+  while (true) {
+    const found = LOCKFILES.filter((f) => existsSync(join(dir, f)));
+    const parent = dirname(dir);
+    if (found.length > 0 || parent === dir || existsSync(join(dir, ".git"))) return found;
+    dir = parent;
+  }
 }
 
 /**

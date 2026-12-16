@@ -1,6 +1,6 @@
 {
   "name": "greenly",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "description": "Config-driven project check runner. Define your lint/format/typecheck/test/custom steps in greenly.config.ts and run them with one command.",
   "keywords": [
     "autofix",
@@ -68,7 +68,8 @@
     "greenly": "dist/cli.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "schema.json"
   ],
   "type": "module",
   "sideEffects": false,
@@ -76,7 +77,8 @@
     ".": {
       "types": "./dist/index.d.mts",
       "default": "./dist/index.mjs"
-    }
+    },
+    "./schema.json": "./schema.json"
   },
   "publishConfig": {
     "access": "public",

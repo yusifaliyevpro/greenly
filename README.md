@@ -31,8 +31,9 @@ Run this and greenly sets everything up for you, based on the tools your project
 
 ```bash
 pnpx greenly init
-# or: npx greenly init
 ```
+
+For CI or AI agents, `pnpx greenly init --yes` does the same without questions (see `greenly init --help`).
 
 ## Install
 
@@ -77,10 +78,10 @@ Or wire it into your scripts so `pnpm check` works too:
 ## How it works
 
 - Checks run **in order**. Each `command` runs in your shell with its output streamed live, so failures show up immediately.
-- If a check fails and declares an `onFail`, greenly asks **Yes/No** whether to run the fixer, then continues.
+- If a check fails and declares an `onFail`, greenly asks **Yes/No** whether to run the fixer. The check then **runs again**, and only counts as fixed when it passes. In git projects greenly also lists the files the fixer changed.
 - A check is **warned** (not clean, but not blocking) when:
   - it is marked `optional: true` and fails, or
-  - its command exits `0` but prints warnings (e.g. oxlint's `Found 2 warnings and 0 errors.`, ESLint's `(0 errors, 2 warnings)`), so nobody (human or AI agent) mistakes it for a clean run. Set `ignoreWarnings: true` on a check to opt out.
+  - its command exits `0` but prints warnings (the summaries of oxlint, ESLint, Biome, Stylelint, Clippy and React Doctor are known, e.g. `Found 2 warnings and 0 errors.`), so nobody (human or AI agent) mistakes it for a clean run. Set `ignoreWarnings: true` on a check to opt out.
 - greenly exits with code `1` if any non-optional check is still failing (with `--strict`, also if any check warned), otherwise `0`.
 - In a monorepo, greenly uses the nearest `greenly.config.*` in the current folder or a parent (up to the repository root) and runs the commands from that config's folder.
 - Every run saves each check's output (pass or fail) to `node_modules/.cache/greenly/logs/<check>.log`, plus a `last-run.json` summary. A full run replaces all logs; `greenly oxlint oxfmt` replaces only those two. Read them later with `greenly logs`, without running the checks again.
@@ -88,16 +89,50 @@ Or wire it into your scripts so `pnpm check` works too:
   - Runs of named checks that share no check (`greenly typescript oxlint` and `greenly clippy`) run at the same time.
   - If they share a check, only that check waits, until the other run has finished it. The run does its other checks first, so their order can change.
   - A full run (`greenly` with no names) never overlaps with any other run, so two slow test suites never fight over RAM. `greenly --failed` counts as a run of named checks.
+- A check may itself run greenly for other checks of the project. Running itself again is an error instead of an endless loop.
+- Stopping greenly also stops the commands it started. If greenly is force-killed and can't do that, the next run ends the leftover commands it finds.
+
+### Parallel runs
+
+`greenly --parallel` (or `parallel: true` in the config) runs up to 4 checks at the same time; `--parallel=8` or `parallel: 8` sets the number.
+
+- Each check's output is printed in one piece when it finishes.
+- Fixers edit files, so they run after the checks running at the same time have finished.
+- `parallel: false` on a check makes it run alone: after the checks before it, and before the ones after it. Use it for checks that write files others read, like a build or code generation.
+
+### Where a check runs
+
+`when` limits a check to some environments:
+
+```ts
+checks: [
+  { name: "Lint", command: "pnpm oxlint" }, // everywhere
+  { name: "Build", command: "pnpm build", when: "ci" },
+  { name: "Tests", command: "pnpm test", when: ["ci", "agent"] },
+  { name: "Doctor", command: "pnpm doctor", when: (env) => !env.agent },
+];
+```
+
+- `"local"`: your own terminal. `"ci"`: the `CI` env var is set. `"agent"`: an AI agent's terminal. An agent working inside CI is both `ci` and `agent`.
+- Skipped checks are named in the summary. `greenly build` runs the check anyway, because you asked for it.
 
 ### In AI agent terminals
 
 In AI agent terminals (Claude Code, Cursor, Codex, Gemini CLI, Copilot CLI, ...), greenly keeps the output small so agents don't need to `tail` it and run the checks again:
 
-- Output is **compact**: one line per passing check, and the last 40 lines of each failing or warned check. The summary points each problem check at its saved log file (`→ node_modules/.cache/greenly/logs/tests.log (412 lines)`). Use `--verbose` for the full live output.
-- After fixing, `greenly --failed` runs only the checks that failed, warned or did not run last time.
+- Output is **compact**: a line when a check starts and one when it passes (plus one every 30 seconds while it runs), and the last 40 lines of each failing or warned check. The summary points each problem check at its saved log file (`→ node_modules/.cache/greenly/logs/tests.log (412 lines)`). Use `--verbose` for the full live output.
+- After fixing, `greenly --failed` runs only the checks that failed, warned or did not run last time, and checks added since.
+- The summary compares with the last run: `Since the last run: 2 now passing (oxlint, tests), 1 still failing (build)`.
+- In git projects, `greenly logs` tells whether any file changed since each check ran. If none did, the results still hold and there is no need to run the checks again.
+- greenly never prompts there, even when the agent's terminal is a TTY.
 - A short usage box is printed after the run. Its last line names `-nh` (`--no-hints`), which hides it on later runs to save the agent's context.
 
 Normal terminals and plain CI keep the full streamed output and show no box.
+
+Two optional extras, added by `greenly init` (they also work in a project that already has a config):
+
+- `greenly init --agents` adds a short section about greenly to `AGENTS.md`. Running it again updates only that section.
+- `greenly init --stop-hook` adds a [Claude Code Stop hook](https://code.claude.com/docs/en/hooks) to `.claude/settings.json`. When Claude wants to finish, greenly runs the checks, and sends Claude back with the errors if any fails. Checks that already ran on exactly the same files are not run again, and Claude is let go when it is sent back but changes nothing.
 
 ## Use it in CI
 
@@ -130,6 +165,12 @@ steps with one:
 +        run: pnpm check
 ```
 
+In GitHub Actions greenly turns these on by itself:
+
+- **Log groups:** each check's output is a collapsed line in the job log that you click to open.
+- **Annotations:** each failed check is an error at the top of the run page, with the end of its output.
+- **Job summary:** a table on the run page with the result and time of each check.
+
 ## Examples in the wild
 
 Real `greenly.config.ts` files that mix the usual checks with project-specific ones:
@@ -141,15 +182,21 @@ Real `greenly.config.ts` files that mix the usual checks with project-specific o
 
 ## Config reference
 
-| Field                     | Type                                       | Description                                                               |
-| ------------------------- | ------------------------------------------ | ------------------------------------------------------------------------- |
-| `name`                    | `string?`                                  | Project name shown in the banner.                                         |
-| `checks`                  | `Check[]`                                  | Ordered list of checks.                                                   |
-| `checks[].name`           | `string`                                   | Label shown while running and in the summary.                             |
-| `checks[].command`        | `string \| () => void \| Promise<void>`    | Shell command (e.g. `"pnpm tsc --noEmit"`), or a function run in-process. |
-| `checks[].onFail`         | `string \| (ctx) => void \| Promise<void>` | Fixer run (after a Yes/No prompt) when the check fails.                   |
-| `checks[].optional`       | `boolean?`                                 | When `true`, a failure warns instead of failing the run.                  |
-| `checks[].ignoreWarnings` | `boolean?`                                 | When `true`, warnings in a passing command's output are not reported.     |
+| Field                     | Type                                                                  | Description                                                                   |
+| ------------------------- | --------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `name`                    | `string?`                                                             | Project name shown in the banner.                                             |
+| `parallel`                | `boolean \| number?`                                                  | Run checks at the same time (up to 4, or the given number). Off by default.   |
+| `checks`                  | `Check[]`                                                             | Ordered list of checks.                                                       |
+| `checks[].name`           | `string`                                                              | Label shown while running and in the summary. Must be unique.                 |
+| `checks[].command`        | `string \| (ctx) => void \| Promise<void>`                            | Shell command (e.g. `"pnpm tsc --noEmit"`), or a function run in-process.     |
+| `checks[].onFail`         | `string \| (ctx) => void \| Promise<void>`                            | Fixer run (after a Yes/No prompt) when the check fails.                       |
+| `checks[].optional`       | `boolean?`                                                            | When `true`, a failure warns instead of failing the run.                      |
+| `checks[].ignoreWarnings` | `boolean?`                                                            | When `true`, warnings in a passing command's output are not reported.         |
+| `checks[].timeout`        | `number?`                                                             | Milliseconds after which the check is stopped and fails. No limit by default. |
+| `checks[].when`           | `"local" \| "ci" \| "agent"`, an array of them, or `(env) => boolean` | Where the check runs. Everywhere by default.                                  |
+| `checks[].parallel`       | `boolean?`                                                            | `false`: never run this check at the same time as another one.                |
+
+A wrong value or two checks with the same name stop greenly with an error. Unknown fields (`onfail`) are ignored with a warning.
 
 `command` can be a function instead of a shell string. It may be async, and it must **throw** (or reject) to mark the check as failed. When it throws, greenly prints only the error's `message` (and its `cause` if present) - not a stack trace - so make the message descriptive:
 
@@ -164,6 +211,20 @@ export default defineConfig({
     },
   ],
 });
+```
+
+The function gets a context: `log()` prints a line, `warn()` prints one and reports the check as having warnings, and `signal` is aborted when the check times out or the run is stopped. Everything the function prints, `console.log` included, is saved in the check's log:
+
+```ts
+{
+  name: "API",
+  timeout: 10_000,
+  command: async ({ warn, signal }) => {
+    const res = await fetch("https://api.example.com/health", { signal });
+    if (!res.ok) throw new Error(`API returned ${res.status}`);
+    if (res.headers.has("deprecation")) warn("This API version is deprecated");
+  },
+}
 ```
 
 `onFail` can also be a function, useful for custom fix logic:
@@ -193,27 +254,43 @@ greenly.config.js   greenly.config.mjs   greenly.config.cjs
 greenly.config.json
 ```
 
+For autocomplete in `greenly.config.json`, start it with `"$schema": "./node_modules/greenly/schema.json"`.
+
 ## CLI
 
-| Command / Flag         | Description                                                                                                                                            |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `greenly`              | Run the checks from `greenly.config.*`.                                                                                                                |
-| `greenly init`         | Set up a config by answering a few questions, then install greenly.                                                                                    |
-| `greenly <check>...`   | Run only the named checks, e.g. `greenly oxlint tests`. A check's name is its lowercase `name` with spaces as dashes (`Expo Doctor` -> `expo-doctor`). |
-| `-y`, `--yes`, `--fix` | Auto-run every `onFail` fixer without prompting (great for CI / agents).                                                                               |
-| `--no-fix`             | Run all checks, never prompt or fix, just report.                                                                                                      |
-| `--strict`             | Warned checks (warnings, failed optional checks) also exit `1`.                                                                                        |
-| `--failed`             | Run only the checks that failed, warned or did not run in the last run.                                                                                |
-| `--bail`               | Stop at the first failed check. The rest are reported as not run.                                                                                      |
-| `--json`               | Print only a JSON report (no prompts, no live output).                                                                                                 |
-| `--verbose`            | Stream the full output in AI agent terminals too.                                                                                                      |
-| `-nh`, `--no-hints`    | Don't print the usage box shown in AI agent terminals.                                                                                                 |
-| `greenly logs`         | List the last run's checks with status, duration and log file. Prints no log contents.                                                                 |
-| `greenly logs <check>` | Print the saved output of the named checks. `--failed` prints all failed, warned and not-run ones; `--json` prints the summary file.                   |
-| `-v`, `--version`      | Print the version.                                                                                                                                     |
-| `-h`, `--help`         | Show help.                                                                                                                                             |
+| Command / Flag         | Description                                                                                                                                                                  |
+| ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `greenly`              | Run the checks from `greenly.config.*`.                                                                                                                                      |
+| `greenly init`         | Set up a config by answering a few questions, then install greenly. `--yes` asks nothing; `--agents` and `--stop-hook` set up AI agents. All options: `greenly init --help`. |
+| `greenly <check>...`   | Run only the named checks, e.g. `greenly oxlint tests`. A check's name is its lowercase `name` with spaces as dashes (`Expo Doctor` -> `expo-doctor`).                       |
+| `-y`, `--yes`, `--fix` | Auto-run every `onFail` fixer without prompting (great for CI / agents).                                                                                                     |
+| `--no-fix`             | Run all checks, never prompt or fix, just report.                                                                                                                            |
+| `--strict`             | Warned checks (warnings, failed optional checks) also exit `1`.                                                                                                              |
+| `--parallel`           | Run checks at the same time, up to 4 or `--parallel=<n>`. `--no-parallel` overrides the config.                                                                              |
+| `--failed`             | Run only the checks that failed, warned or did not run in the last run, and checks added since.                                                                              |
+| `--bail`               | Stop at the first failed check. The rest are reported as not run.                                                                                                            |
+| `--list`               | List the checks with their commands and fixers, without running them. Works with `--json`.                                                                                   |
+| `--json`               | Print only a JSON report (no prompts, no live output): status, output tail, log file, fixer, changed files and rerun command of each check.                                  |
+| `--verbose`            | Stream the full output in AI agent terminals too.                                                                                                                            |
+| `-nh`, `--no-hints`    | Don't print the usage box shown in AI agent terminals.                                                                                                                       |
+| `greenly logs`         | List the last run's checks with status, duration and log file, and whether files changed since. Prints no log contents.                                                      |
+| `greenly logs <check>` | Print the saved output of the named checks. `--failed` prints all failed, warned and not-run ones; `--json` prints the summary file.                                         |
+| `-v`, `--version`      | Print the version.                                                                                                                                                           |
+| `-h`, `--help`         | Show help.                                                                                                                                                                   |
 
 When stdout is **not a TTY** (CI, piped output), greenly is non-interactive by default, so it never prompts and nothing hangs. Use `--yes` there to auto-apply fixes.
+
+Mistyped flags and check names get a suggestion: `Unknown check: oxlnt (did you mean oxlint?)`.
+
+## Use it from code
+
+```ts
+import { loadConfig, runChecks } from "greenly";
+
+const { exitCode, results } = await runChecks(await loadConfig(), { checks: ["oxlint"], parallel: true });
+```
+
+`runChecks` prints nothing by default (`output: "stream"` or `"compact"` change that), never prompts, saves no logs, and resolves even when checks fail. It also takes `autoFix`, `strict`, `bail`, `cwd` and an abort `signal`.
 
 ## Demo
 

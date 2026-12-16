@@ -9,11 +9,13 @@ import {
   CHECK_PRESETS,
   configFileName,
   declaredGreenlyVersion,
+  formatLike,
   greenlyLocation,
   installedDependencies,
   packageScripts,
   pmContext,
   renderConfig,
+  scriptFits,
   shouldOfferInstall,
   withCheckScript,
 } from "../src/lib/init";
@@ -117,7 +119,13 @@ describe("buildChecks", () => {
   });
 
   it("prefers matching package.json scripts over raw tool commands", () => {
-    const scripts = new Set(["fmt:check", "fmt", "lint", "lint:fix", "test", "build", "typecheck"]);
+    const scripts = new Map([
+      ["fmt:check", "oxfmt --check"],
+      ["fmt", "oxfmt"],
+      ["lint", "oxlint"],
+      ["test", "vitest run"],
+      ["typecheck", "tsc --noEmit"],
+    ]);
     expect(buildChecks(["oxfmt"], "pnpm", { scripts })[0]).toEqual({
       name: "Oxfmt",
       command: "pnpm fmt:check",
@@ -133,7 +141,7 @@ describe("buildChecks", () => {
 
   it("uses the run prefix for scripts and falls back per field", () => {
     // Only the check script exists; the fix falls back to the raw tool command.
-    const scripts = new Set(["fmt:check"]);
+    const scripts = new Map([["fmt:check", "oxfmt --check"]]);
     expect(buildChecks(["oxfmt"], "npm", { scripts })[0]).toEqual({
       name: "Oxfmt",
       command: "npm run fmt:check",
@@ -163,7 +171,7 @@ describe("packageScripts", () => {
   it("collects script names", () => {
     const set = packageScripts({ scripts: { "fmt:check": "oxfmt --check", lint: "oxlint" } });
     expect(set.has("fmt:check")).toBe(true);
-    expect(set.has("lint")).toBe(true);
+    expect(set.get("lint")).toBe("oxlint");
   });
 
   it("handles missing scripts / package.json", () => {
@@ -243,7 +251,8 @@ describe("installedDependencies", () => {
 });
 
 function shownPresetIds(installed: string[]): string[] {
-  return availablePresets(new Set(installed)).map((p) => p.value);
+  const scripts = new Map([["build", "tsdown"]]);
+  return availablePresets({ deps: new Set(installed), scripts }).map((p) => p.value);
 }
 
 describe("availablePresets", () => {
@@ -287,9 +296,54 @@ describe("availablePresets", () => {
     expect(ids(["expo"])).toContain("expo-doctor");
   });
 
-  it("always offers Build regardless of installed dependencies", () => {
+  it("offers Build only with a build script", () => {
     expect(ids([])).toContain("build");
-    expect(ids(["eslint"])).toContain("build");
+    expect(availablePresets({})).toEqual([]);
+  });
+
+  it("offers the other supported tools", () => {
+    const deps = ["jest", "@biomejs/biome", "knip", "@playwright/test", "stylelint"];
+    expect(ids(deps)).toEqual(["biome", "stylelint", "knip", "jest", "playwright", "build"]);
+    expect(availablePresets({ cargo: ["Cargo.toml"] }).map((p) => p.value)).toEqual(["clippy"]);
+  });
+});
+
+const build = (selected: string[], scripts: Record<string, string>) =>
+  buildChecks(selected, "pnpm", { scripts: new Map(Object.entries(scripts)) }).map((c) => [c.name, c.command]);
+
+describe("scripts of a project", () => {
+  it("uses a script only for the tool it runs", () => {
+    expect(build(["oxlint", "eslint"], { lint: "eslint ." })).toEqual([
+      ["Oxlint", "pnpm oxlint"],
+      ["ESLint", "pnpm lint"],
+    ]);
+  });
+
+  it("makes one check of two tools that share a script", () => {
+    expect(build(["oxlint", "eslint"], { lint: "oxlint && eslint ." })).toEqual([["Lint", "pnpm lint"]]);
+    expect(build(["oxlint"], { lint: "turbo run lint" })).toEqual([["Oxlint", "pnpm lint"]]);
+  });
+
+  it("avoids test scripts that watch or do nothing", () => {
+    expect(scriptFits("vitest", "vitest")).toBe(false);
+    expect(scriptFits("vitest run --coverage", "vitest")).toBe(true);
+    expect(scriptFits("vitest --run", "vitest")).toBe(true);
+    expect(scriptFits("jest --watch", "jest")).toBe(false);
+    expect(scriptFits('echo "Error: no test specified" && exit 1', "vitest")).toBe(false);
+  });
+
+  it("points Clippy at a nested Cargo.toml", () => {
+    expect(buildChecks(["clippy"], "pnpm", { cargo: ["src-tauri/Cargo.toml"] })[0].command).toBe(
+      "cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets",
+    );
+  });
+});
+
+describe("formatLike", () => {
+  it("keeps indentation, line endings and the final newline", () => {
+    expect(formatLike('{\n\t"a": 1\n}\n', { a: 1 })).toBe('{\n\t"a": 1\n}\n');
+    expect(formatLike('{\r\n    "a": 1\r\n}', { a: 1 })).toBe('{\r\n    "a": 1\r\n}');
+    expect(formatLike("", { a: 1 })).toBe('{\n  "a": 1\n}\n');
   });
 });
 
@@ -345,7 +399,8 @@ describe("renderConfig", () => {
   it("renders JSON", () => {
     const out = renderConfig({ name: "MyApp", checks: sampleChecks, ext: "json", isModule: false });
     const parsed = JSON.parse(out);
-    expect(parsed).toEqual({ name: "MyApp", checks: sampleChecks });
+    expect(parsed).toMatchObject({ name: "MyApp", checks: sampleChecks });
+    expect(parsed.$schema).toContain("schema.json");
   });
 });
 

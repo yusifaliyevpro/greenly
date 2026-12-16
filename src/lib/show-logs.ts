@@ -3,10 +3,12 @@ import { dirname, join, relative } from "node:path";
 import type { LogsArgs } from "./args";
 import { colors } from "./colors";
 import { ConfigNotFoundError, findConfigFile } from "./config";
+import { fingerprint, takeSnapshot } from "./git";
 import { CACHE_DIR, lineCount, needsRerun, readManifest } from "./logs";
 import type { LogEntry, LogStatus } from "./logs";
 import { formatDuration } from "./runner";
 import { checkSlug } from "./select";
+import { withSuggestion } from "./suggest";
 
 const ICON: Record<LogStatus, string> = {
   passed: colors.green("✔"),
@@ -33,6 +35,25 @@ export function logBody(content: string): string {
   return (start === -1 ? content : content.slice(start + 2)).replace(/\s+$/, "");
 }
 
+/** A check's saved log, or `undefined` when the file is missing. `dir`: the cache folder. */
+export function readLog(dir: string, entry: LogEntry): string | undefined {
+  try {
+    return readFileSync(join(dir, entry.file), "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+/** Which saved results still hold, because no file changed since that check ran. */
+export function freshnessText(checks: readonly LogEntry[], files: string | undefined): string {
+  const ran = checks.filter((e) => e.status !== "not-run");
+  if (files === undefined || ran.length === 0) return "";
+  const fresh = ran.filter((e) => e.files === files);
+  if (fresh.length === 0) return "Files have changed since these checks ran.";
+  if (fresh.length === ran.length) return "No file has changed since, so these results still hold.";
+  return `No file has changed since these ran, so their results still hold: ${fresh.map((e) => e.slug).join(", ")}`;
+}
+
 function statusText(entry: LogEntry): string {
   if (entry.reason === "warnings") return "warnings";
   if (entry.reason === "optional") return "failed (optional)";
@@ -40,7 +61,7 @@ function statusText(entry: LogEntry): string {
 }
 
 /** `greenly logs`: print the last run's saved output. Returns the exit code. */
-export function showLogs(args: LogsArgs, cwd: string = process.cwd()): number {
+export async function showLogs(args: LogsArgs, cwd: string = process.cwd()): Promise<number> {
   const configFile = findConfigFile(cwd);
   if (!configFile) {
     console.error(colors.red(new ConfigNotFoundError(cwd).message));
@@ -55,7 +76,12 @@ export function showLogs(args: LogsArgs, cwd: string = process.cwd()): number {
   const display = (file: string) => relative(cwd, join(dir, file)).replaceAll("\\", "/");
 
   if (args.json) {
-    const checks = manifest.checks.map((e) => ({ ...e, file: display(e.file) }));
+    const files = fingerprint(await takeSnapshot(dirname(configFile)));
+    const checks = manifest.checks.map((e) => ({
+      ...e,
+      file: display(e.file),
+      ...(files === undefined || e.files === undefined ? {} : { filesUnchanged: e.files === files }),
+    }));
     console.log(JSON.stringify({ ...manifest, checks }, null, 2));
     return 0;
   }
@@ -71,14 +97,17 @@ export function showLogs(args: LogsArgs, cwd: string = process.cwd()): number {
           : `${took.padStart(7)}  ${lineCount(e.lines).padStart(11)}  ${colors.dim(display(e.file))}`;
       console.log(`  ${ICON[e.status]} ${e.slug.padEnd(width)}  ${statusText(e).padEnd(17)}${details}`);
     }
+    const freshness = freshnessText(manifest.checks, fingerprint(await takeSnapshot(dirname(configFile))));
+    if (freshness) console.log(`\n${freshness}`);
     return 0;
   }
 
   const wanted = new Set(args.names.map(checkSlug));
   const unknown = [...wanted].filter((slug) => !manifest.checks.some((e) => e.slug === slug));
   if (unknown.length > 0) {
-    console.error(colors.red(`No saved log for: ${unknown.join(", ")}`));
-    console.error(`Saved checks: ${manifest.checks.map((e) => e.slug).join(", ")}`);
+    const saved = manifest.checks.map((e) => e.slug);
+    console.error(colors.red(`No saved log for: ${unknown.map((slug) => withSuggestion(slug, saved)).join(", ")}`));
+    console.error(`Saved checks: ${saved.join(", ")}`);
     return 1;
   }
   if (args.failed) for (const slug of needsRerun(manifest)) wanted.add(slug);
@@ -97,10 +126,8 @@ export function showLogs(args: LogsArgs, cwd: string = process.cwd()): number {
       console.log(colors.dim("(not run)\n"));
       continue;
     }
-    let content = "";
-    try {
-      content = readFileSync(join(dir, e.file), "utf8");
-    } catch {
+    const content = readLog(dir, e);
+    if (content === undefined) {
       console.log(colors.dim("(log file missing)\n"));
       continue;
     }
